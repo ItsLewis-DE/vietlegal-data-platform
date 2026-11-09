@@ -1,0 +1,8 @@
+repo_id: th1nhng0/vietnamese-legal-documents
+repo_type: dataset
+source_revision: main
+scope: current_v1
+configs:
+  - metadata
+  - content
+  - relationships
