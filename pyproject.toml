@@ -15,6 +15,7 @@ dependencies = [
 
 [project.scripts]
 bronze-source = "bronze.source:main"
+bronze-plan = "bronze.plan:main"
 
 [tool.setuptools.packages.find]
 include = ["bronze*"]

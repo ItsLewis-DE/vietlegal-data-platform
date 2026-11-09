@@ -1,8 +1,8 @@
 # RAG Office
 
-Hiện đã triển khai **Bronze bước 1: chốt nguồn và commit** theo
-[thiết kế Bronze](docs/bronze-ingestion-flow.md). Các bước lập kế hoạch tệp,
-tải Parquet, xác minh checksum, manifest COMPLETE và bàn giao Silver chưa triển khai.
+Hiện đã triển khai **Bronze bước 1: chốt nguồn và commit** và **bước 2: lập kế
+hoạch tệp** theo [thiết kế Bronze](docs/bronze-ingestion-flow.md). Các bước tải
+Parquet, xác minh checksum thực nhận, manifest COMPLETE và bàn giao Silver chưa triển khai.
 
 ## Cài đặt
 
@@ -56,7 +56,64 @@ sơ được công bố thì bước 1 chưa hoàn tất; chạy lại có thể
 Tên config được kiểm tra theo phạm vi nội bộ. Việc đối chiếu config với tệp thực
 tế tại commit, lấy dung lượng và checksum thuộc bước lập kế hoạch tiếp theo.
 
+## Chạy bước 2
+
+Sau khi bước 1 tạo `source-lock.json`, dùng đúng run ID đó:
+
+```bash
+.venv/bin/bronze-plan --run-id bronze-001
+```
+
+Cài lại package bằng `pip install -e .` nếu môi trường đã được cài trước khi thêm
+lệnh `bronze-plan`. Cũng có thể dùng `.venv/bin/python -m bronze.plan --run-id bronze-001`.
+
+Bước 2 chỉ đọc hồ sơ nguồn, không đọc lại YAML hoặc resolve lại `main`. Nó gọi
+`dataset_info(files_metadata=True)` theo commit đã chốt, xác nhận ba đường dẫn
+Parquet bắt buộc và khai báo config/split trên dataset card, rồi lấy dung lượng
+và SHA-256 LFS. Thiếu file, thiếu hash chuẩn, sai commit hoặc bố cục nguồn không
+còn khớp `current_v1` sẽ chặn công bố kế hoạch.
+
+Kế hoạch được in ra stdout và lưu tại:
+
+```text
+var/bronze/runs/bronze-001/ingestion-plan.json
+```
+
+Kế hoạch chứa các đường dẫn nguồn, dung lượng/hash **dự kiến**, schema và số dòng
+**nguồn công bố**, tổng số byte dữ liệu dự kiến, policy tải và thời điểm truy vấn
+`planned_at` theo UTC. Metadata dùng để lập kế hoạch được giữ trong
+`source_metadata` ngay trong JSON; không cần thêm file bằng chứng riêng ở bước này.
+`source_lock_sha256` liên kết kế hoạch với đúng nội dung hồ sơ nguồn đã đọc.
+`storage_path` tương đối so với thư mục chứa kế hoạch, ví dụ
+`metadata/metadata.parquet`; đây mới là nơi dự định lưu, chưa tạo file dữ liệu.
+
+Policy mặc định là tải tối đa một file đồng thời, tối đa ba attempt cho mỗi file
+(tính cả lần đầu). Có thể chỉ định khi lập kế hoạch lần đầu:
+
+```bash
+.venv/bin/bronze-plan --run-id bronze-001 --max-concurrent-files 2 --max-attempts-per-file 5
+```
+
+Policy được ghi để bước tải sử dụng về sau; bước 2 không thực hiện tải hay retry
+Parquet. Tổng byte là dung lượng ba file nén, chưa tính hồ sơ, file tạm hay bản sao.
+Schema/số dòng chưa được tự đo từ Parquet và chưa được coi là kết quả xác minh.
+
+Chạy lại cùng run và policy sẽ kiểm tra rồi dùng nguyên kế hoạch cũ, không gọi
+nguồn, không cập nhật thời điểm và không ghi đè. Hồ sơ nguồn thay đổi, kế hoạch
+hỏng hoặc policy khác sẽ bị từ chối. Khóa `.plan.lock` phối hợp các tiến trình
+lập kế hoạch trên cùng filesystem Linux; kế hoạch được công bố bằng ghi tệp tạm
+rồi thay tên nguyên tử. Bước 2 không sửa `source-lock.json` và không chạy bước 1
+thay người dùng khi hồ sơ nguồn còn thiếu.
+
 ## Kiểm tra
+
+Kiểm thử riêng bước 2, chạy offline:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p 'test_plan.py' -v
+```
+
+Chạy toàn bộ kiểm thử:
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
