@@ -13,6 +13,55 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 ```
 
+## MinIO bằng Docker
+
+Yêu cầu Docker Engine và Docker Compose v2. Chuẩn bị cấu hình lần đầu:
+
+```bash
+cp .env.example .env
+# Sửa MINIO_ROOT_PASSWORD trong .env (ít nhất 8 ký tự).
+docker compose up -d
+```
+
+Compose khởi chạy MinIO, chờ healthcheck thành công rồi tạo bucket `rag-office`
+(đổi qua `MINIO_BUCKET`). Service `minio-init` kết thúc với mã 0 khi tạo xong;
+chạy lại không xóa hoặc ghi đè bucket đã có. `.env` được bỏ qua bởi Git.
+
+| Mục | Giá trị mặc định |
+|---|---|
+| Console | http://localhost:9001 |
+| S3 API từ máy host | http://localhost:9000 |
+| S3 API từ service cùng Compose | http://minio:9000 |
+| Tài khoản / access key | `MINIO_ROOT_USER` trong `.env` |
+| Mật khẩu / secret key | `MINIO_ROOT_PASSWORD` trong `.env` |
+| Bucket | `rag-office` |
+| Region cho S3 client | `us-east-1` |
+
+Các cổng chỉ bind trên `127.0.0.1`. Có thể đổi cổng host bằng `MINIO_API_PORT`
+và `MINIO_CONSOLE_PORT` trong `.env`. S3 client dùng HTTP và path-style addressing.
+
+```bash
+docker compose ps -a
+docker compose logs --tail=50 minio minio-init
+curl -f http://localhost:9000/minio/health/live
+docker compose stop                 # Dừng; khởi chạy lại bằng docker compose up -d
+docker compose down                 # Gỡ container/network, giữ dữ liệu
+```
+
+Dữ liệu nằm trong Docker volume `rag-office_minio-data`, tồn tại qua các lần
+khởi động lại hoặc tạo lại container. `docker compose down -v` xóa cả volume.
+
+MinIO Community hiện phân phối mã nguồn theo
+[hướng dẫn upstream](https://github.com/minio/minio#source-only-distribution).
+[Dockerfile](docker/minio/Dockerfile) build MinIO `RELEASE.2025-04-22T22-12-26Z`
+và `mc` `RELEASE.2025-04-16T18-13-26Z`, kiểm tra SHA-256 của source archive.
+Đây là cấu hình phát triển local ghim phiên bản cũ; lần build đầu cần mạng và
+có thể mất vài phút. Nếu đã có image `rag-office-minio:2025-04` local thì Compose
+tái sử dụng. Muốn build lại: `docker compose build minio`.
+
+MinIO đã sẵn sàng cho lưu trữ S3; các lệnh Bronze hiện vẫn ghi vào filesystem
+`var/bronze/runs` như mô tả bên dưới.
+
 ## Chạy bước 1
 
 ```bash

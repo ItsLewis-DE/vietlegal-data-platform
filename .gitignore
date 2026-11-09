@@ -2,3 +2,6 @@
 __pycache__/
 *.egg-info/
 var/
+.env
+.env.*
+!.env.example
