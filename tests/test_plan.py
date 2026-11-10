@@ -4,15 +4,16 @@ from copy import deepcopy
 from io import StringIO
 import hashlib
 import json
-from pathlib import Path
-import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 
+from botocore.exceptions import EndpointConnectionError
 from huggingface_hub.hf_api import DatasetInfo
 import httpx
 
 from bronze.plan import main, plan_ingestion
+from tests.support import memory_store, overwrite
 
 
 COMMIT = "8977887f17be2defae4c5171d55562e1cde7d695"
@@ -65,23 +66,20 @@ def metadata_response():
 
 class PlanTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.runs_dir = Path(self.temporary.name)
-        self.run_dir = self.runs_dir / RUN_ID
-        self.run_dir.mkdir()
-        self.source_path = self.run_dir / "source-lock.json"
-        self.source_path.write_text(json.dumps(SOURCE), encoding="utf-8")
-        self.source_bytes = self.source_path.read_bytes()
-        self.plan_path = self.run_dir / "ingestion-plan.json"
+        self.store = memory_store()
+        self.source_key = self.store.key(RUN_ID, "source-lock.json")
+        self.store.create_json(self.source_key, SOURCE)
+        self.source_bytes = self.store.read_bytes(self.source_key)
+        self.plan_key = self.store.key(RUN_ID, "ingestion-plan.json")
         self.api = Mock()
         self.api.dataset_info.return_value = metadata_response()
 
     def plan(self, **kwargs):
-        return plan_ingestion(run_id=RUN_ID, runs_dir=self.runs_dir, api=self.api, **kwargs)
+        return plan_ingestion(run_id=RUN_ID, store=self.store, api=self.api, **kwargs)
 
     def test_plan_uses_saved_commit_and_preserves_source(self):
-        plan = self.plan()
+        with patch("pathlib.Path.mkdir", side_effect=AssertionError("No local directory")):
+            plan = self.plan()
         self.api.dataset_info.assert_called_once_with(
             repo_id=SOURCE["repo_id"], revision=COMMIT, files_metadata=True, timeout=30
         )
@@ -92,31 +90,34 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan["files"][0]["expected_sha256"], "1" * 64)
         self.assertEqual(plan["files"][0]["source_reported_num_rows"], 10)
         self.assertEqual(plan["files"][0]["source_reported_schema"], [{"name": "id", "dtype": "string"}])
-        self.assertEqual(plan["files"][0]["storage_path"], "metadata/metadata.parquet")
+        self.assertEqual(plan["files"][0]["storage_path"], f"runs/{RUN_ID}/metadata/metadata.parquet")
+        self.assertEqual(plan["source_lock_ref"], f"s3://bronze/{self.source_key}")
+        self.assertEqual(plan["storage"]["bucket"], "bronze")
+        self.assertEqual(plan["plan_version"], 2)
         self.assertEqual(plan["source_lock_sha256"], hashlib.sha256(self.source_bytes).hexdigest())
-        self.assertEqual(self.source_path.read_bytes(), self.source_bytes)
-        self.assertEqual(json.loads(self.plan_path.read_text()), plan)
+        self.assertEqual(self.store.read_bytes(self.source_key), self.source_bytes)
+        self.assertEqual(json.loads(self.store.read_bytes(self.plan_key)), plan)
         self.assertEqual(
-            {p.name for p in self.run_dir.iterdir()},
-            {"source-lock.json", ".plan.lock", "ingestion-plan.json"},
+            set(self.store.client.objects),
+            {("bronze", self.source_key), ("bronze", self.plan_key)},
         )
         self.assertNotIn("actual_size_bytes", plan["files"][0])
 
     def test_resume_uses_plan_without_network_or_modification(self):
         original = self.plan()
-        original_bytes = self.plan_path.read_bytes()
+        original_bytes = self.store.read_bytes(self.plan_key)
         with patch("bronze.plan.HfApi") as factory:
-            again = plan_ingestion(run_id=RUN_ID, runs_dir=self.runs_dir)
+            again = plan_ingestion(run_id=RUN_ID, store=self.store)
         factory.assert_not_called()
         self.assertEqual(again, original)
-        self.assertEqual(self.plan_path.read_bytes(), original_bytes)
+        self.assertEqual(self.store.read_bytes(self.plan_key), original_bytes)
 
     def test_step_1_is_required_and_never_invoked_implicitly(self):
-        self.source_path.unlink()
+        del self.store.client.objects[self.store.bucket, self.source_key]
         with self.assertRaises(FileNotFoundError):
             self.plan()
         self.api.dataset_info.assert_not_called()
-        self.assertFalse(self.plan_path.exists())
+        self.assertIsNone(self.store.read_optional(self.plan_key))
 
     def test_bad_source_record_stops_before_network(self):
         for changes in (
@@ -129,11 +130,11 @@ class PlanTests(unittest.TestCase):
             {"resolved_at": "not-a-date"},
         ):
             with self.subTest(changes=changes):
-                self.source_path.write_text(json.dumps({**SOURCE, **changes}))
+                overwrite(self.store, self.source_key, json.dumps({**SOURCE, **changes}).encode())
                 with self.assertRaises(ValueError):
                     self.plan()
         self.api.dataset_info.assert_not_called()
-        self.assertFalse(self.plan_path.exists())
+        self.assertIsNone(self.store.read_optional(self.plan_key))
 
     def test_missing_required_file_does_not_publish(self):
         for index in range(3):
@@ -143,13 +144,13 @@ class PlanTests(unittest.TestCase):
                 self.api.dataset_info.return_value = response
                 with self.assertRaisesRegex(ValueError, "Thiếu tệp"):
                     self.plan()
-                self.assertFalse(self.plan_path.exists())
+                self.assertIsNone(self.store.read_optional(self.plan_key))
 
     def test_metadata_from_different_commit_is_rejected(self):
         self.api.dataset_info.return_value.sha = "b" * 40
         with self.assertRaisesRegex(ValueError, "commit đã chốt"):
             self.plan()
-        self.assertFalse(self.plan_path.exists())
+        self.assertIsNone(self.store.read_optional(self.plan_key))
 
     def test_missing_or_inconsistent_size_and_lfs_hash_are_rejected(self):
         for field, value in (
@@ -162,7 +163,7 @@ class PlanTests(unittest.TestCase):
                 self.api.dataset_info.return_value = response
                 with self.assertRaises(ValueError):
                     self.plan()
-                self.assertFalse(self.plan_path.exists())
+                self.assertIsNone(self.store.read_optional(self.plan_key))
         for checksum in (None, "f" * 40, "z" * 64):
             with self.subTest(checksum=checksum):
                 response = metadata_response()
@@ -183,7 +184,7 @@ class PlanTests(unittest.TestCase):
             self.api.dataset_info.return_value = response
             with self.assertRaisesRegex(ValueError, "số dòng/schema"):
                 self.plan()
-        self.assertFalse(self.plan_path.exists())
+        self.assertIsNone(self.store.read_optional(self.plan_key))
 
     def test_duplicate_source_entries_are_rejected(self):
         self.api.dataset_info.return_value.siblings.append(
@@ -191,14 +192,14 @@ class PlanTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "trùng"):
             self.plan()
-        self.assertFalse(self.plan_path.exists())
+        self.assertIsNone(self.store.read_optional(self.plan_key))
 
     def test_network_failure_can_retry_without_partial_plan(self):
         self.api.dataset_info.side_effect = httpx.ConnectError("offline")
         with self.assertRaises(httpx.ConnectError):
             self.plan()
-        self.assertFalse(self.plan_path.exists())
-        self.assertEqual(self.source_path.read_bytes(), self.source_bytes)
+        self.assertIsNone(self.store.read_optional(self.plan_key))
+        self.assertEqual(self.store.read_bytes(self.source_key), self.source_bytes)
         self.api.dataset_info.side_effect = None
         self.assertEqual(self.plan()["status"], "PLANNED")
 
@@ -206,45 +207,49 @@ class PlanTests(unittest.TestCase):
         original = self.plan()
         for payload in ("{bad", "[]", json.dumps({**original, "source_revision": "b" * 40})):
             with self.subTest(payload=payload):
-                self.plan_path.write_text(payload)
+                overwrite(self.store, self.plan_key, payload.encode())
                 with self.assertRaises(ValueError):
                     self.plan()
-                self.assertEqual(self.plan_path.read_text(), payload)
+                self.assertEqual(self.store.read_bytes(self.plan_key).decode(), payload)
         self.api.dataset_info.assert_called_once()
 
     def test_changed_policy_or_source_is_rejected_on_resume(self):
         self.plan()
-        original_bytes = self.plan_path.read_bytes()
+        original_bytes = self.store.read_bytes(self.plan_key)
         with self.assertRaises(ValueError):
             self.plan(max_concurrent_files=2)
-        self.source_path.write_text(json.dumps({**SOURCE, "source_revision": "b" * 40}))
+        overwrite(self.store, self.source_key, json.dumps({**SOURCE, "source_revision": "b" * 40}).encode())
         with self.assertRaises(ValueError):
             self.plan()
-        self.assertEqual(self.plan_path.read_bytes(), original_bytes)
+        self.assertEqual(self.store.read_bytes(self.plan_key), original_bytes)
         self.api.dataset_info.assert_called_once()
 
     def test_source_change_during_query_prevents_publication(self):
         def respond(**kwargs):
-            self.source_path.write_text(json.dumps({**SOURCE, "source_revision": "b" * 40}))
+            overwrite(self.store, self.source_key, json.dumps({**SOURCE, "source_revision": "b" * 40}).encode())
             return metadata_response()
         self.api.dataset_info.side_effect = respond
         with self.assertRaisesRegex(ValueError, "đã thay đổi"):
             self.plan()
-        self.assertFalse(self.plan_path.exists())
+        self.assertIsNone(self.store.read_optional(self.plan_key))
 
     def test_concurrent_planners_publish_one_plan(self):
+        barrier = Barrier(2)
+        def respond(**kwargs):
+            barrier.wait(timeout=5)
+            return metadata_response()
+        self.api.dataset_info.side_effect = respond
         with ThreadPoolExecutor(max_workers=2) as workers:
             plans = list(workers.map(lambda _: self.plan(), range(2)))
         self.assertEqual(plans[0], plans[1])
-        self.api.dataset_info.assert_called_once()
+        self.assertEqual(self.api.dataset_info.call_count, 2)
 
-    def test_interrupted_write_leaves_no_partial_plan(self):
-        with patch("bronze.plan.os.replace", side_effect=OSError("write failed")):
-            with self.assertRaises(OSError):
+    def test_failed_upload_leaves_no_partial_plan(self):
+        with patch.object(self.store.client, "put_object", side_effect=EndpointConnectionError(endpoint_url="http://minio")):
+            with self.assertRaises(EndpointConnectionError):
                 self.plan()
-        self.assertFalse(self.plan_path.exists())
-        self.assertEqual(list(self.run_dir.glob("*.tmp")), [])
-        self.assertEqual(self.source_path.read_bytes(), self.source_bytes)
+        self.assertIsNone(self.store.read_optional(self.plan_key))
+        self.assertEqual(self.store.read_bytes(self.source_key), self.source_bytes)
         self.assertEqual(self.plan()["status"], "PLANNED")
 
     def test_invalid_policy_and_run_id_stop_before_network(self):
@@ -253,16 +258,16 @@ class PlanTests(unittest.TestCase):
                 self.plan(**policy)
         for run_id in ("../escape", "/tmp/escape", "", "a/b"):
             with self.subTest(run_id=run_id), self.assertRaises(ValueError):
-                plan_ingestion(run_id=run_id, runs_dir=self.runs_dir, api=self.api)
+                plan_ingestion(run_id=run_id, store=self.store, api=self.api)
         self.api.dataset_info.assert_not_called()
 
     def test_cli_outputs_plan_and_returns_nonzero_on_failure(self):
-        args = ["--run-id", RUN_ID, "--runs-dir", str(self.runs_dir)]
-        with patch("bronze.plan.HfApi", return_value=self.api), redirect_stdout(StringIO()) as output:
+        args = ["--run-id", RUN_ID]
+        with patch("bronze.plan.BronzeStore.from_env", return_value=self.store), patch("bronze.plan.HfApi", return_value=self.api), redirect_stdout(StringIO()) as output:
             self.assertEqual(main(args), 0)
             self.assertEqual(json.loads(output.getvalue())["status"], "PLANNED")
-        with redirect_stderr(StringIO()) as error, redirect_stdout(StringIO()) as output:
-            self.assertEqual(main(["--run-id", "missing", "--runs-dir", str(self.runs_dir)]), 1)
+        with patch("bronze.plan.BronzeStore.from_env", return_value=self.store), redirect_stderr(StringIO()) as error, redirect_stdout(StringIO()) as output:
+            self.assertEqual(main(["--run-id", "missing"]), 1)
             self.assertIn("bước 1", error.getvalue())
             self.assertEqual(output.getvalue(), "")
 

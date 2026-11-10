@@ -34,7 +34,7 @@ services:
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
-      MINIO_BUCKET: ${MINIO_BUCKET:-rag-office}
+      MINIO_BUCKET: ${MINIO_BUCKET:-bronze}
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |

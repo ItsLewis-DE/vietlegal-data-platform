@@ -23,7 +23,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-Compose khởi chạy MinIO, chờ healthcheck thành công rồi tạo bucket `rag-office`
+Compose khởi chạy MinIO, chờ healthcheck thành công rồi tạo bucket `bronze`
 (đổi qua `MINIO_BUCKET`). Service `minio-init` kết thúc với mã 0 khi tạo xong;
 chạy lại không xóa hoặc ghi đè bucket đã có. `.env` được bỏ qua bởi Git.
 
@@ -34,7 +34,7 @@ chạy lại không xóa hoặc ghi đè bucket đã có. `.env` được bỏ q
 | S3 API từ service cùng Compose | http://minio:9000 |
 | Tài khoản / access key | `MINIO_ROOT_USER` trong `.env` |
 | Mật khẩu / secret key | `MINIO_ROOT_PASSWORD` trong `.env` |
-| Bucket | `rag-office` |
+| Bucket | `bronze` |
 | Region cho S3 client | `us-east-1` |
 
 Các cổng chỉ bind trên `127.0.0.1`. Có thể đổi cổng host bằng `MINIO_API_PORT`
@@ -59,8 +59,36 @@ và `mc` `RELEASE.2025-04-16T18-13-26Z`, kiểm tra SHA-256 của source archive
 có thể mất vài phút. Nếu đã có image `rag-office-minio:2025-04` local thì Compose
 tái sử dụng. Muốn build lại: `docker compose build minio`.
 
-MinIO đã sẵn sàng cho lưu trữ S3; các lệnh Bronze hiện vẫn ghi vào filesystem
-`var/bronze/runs` như mô tả bên dưới.
+## Cấu hình lưu trữ Bronze
+
+Hai bước Bronze đọc/ghi JSON trực tiếp trên MinIO. Chạy lệnh từ thư mục gốc dự án;
+chương trình tự đọc `.env`, biến môi trường đã có được ưu tiên hơn giá trị trong
+file. Không cần tải JSON về thành file local.
+
+| Biến | Ý nghĩa / mặc định |
+|---|---|
+| `MINIO_ENDPOINT` | S3 endpoint; mặc định `http://localhost:<MINIO_API_PORT>` |
+| `MINIO_API_PORT` | Cổng API từ host, mặc định `9000` |
+| `MINIO_BUCKET` | Bucket đã tồn tại, mặc định `bronze` |
+| `MINIO_RUNS_PREFIX` | Prefix chứa hồ sơ run, mặc định `runs` |
+| `MINIO_REGION` | Region ký S3 request, mặc định `us-east-1` |
+| `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` | Tài khoản ứng dụng nếu có |
+| `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | Dùng tài khoản Compose nếu chưa cấu hình tài khoản ứng dụng |
+
+Ví dụ cấu trúc object:
+
+```text
+s3://bronze/runs/bronze-001/source-lock.json
+s3://bronze/runs/bronze-001/ingestion-plan.json
+```
+
+Giữ prefix ổn định theo `run_id` để bước 2 tìm được hồ sơ nguồn mà không cần biết
+commit từ trước. Commit, repository và scope nằm trong hồ sơ và kế hoạch. Chưa
+có cơ chế dedupe snapshot giữa các run khác nhau; phần đó thuộc công bố manifest.
+
+Nếu đã có `.env` cũ, đặt `MINIO_BUCKET=bronze` rồi chạy
+`docker compose run --rm minio-init` để tạo bucket tương ứng. Bucket/dữ liệu cũ
+không bị xóa. Nếu dùng MinIO khác, tạo bucket bằng công cụ quản trị của hệ thống đó.
 
 ## Chạy bước 1
 
@@ -68,8 +96,9 @@ MinIO đã sẵn sàng cho lưu trữ S3; các lệnh Bronze hiện vẫn ghi v�
 .venv/bin/bronze-source --config configs/bronze-source.yaml --run-id bronze-001
 ```
 
-Cấu hình mặc định ghim commit trong tài liệu. Có thể đổi `source_revision` trong
-YAML thành `main` hoặc tên tag/nhánh rồi dùng **run ID mới** để chốt phiên bản đó.
+Cấu hình hiện tại chọn `main`; bước 1 resolve thành commit cụ thể cho run.
+Có thể đổi `source_revision` trong YAML thành commit cố định hoặc tên tag/nhánh
+rồi dùng **run ID mới** để chốt phiên bản đó.
 Nếu bỏ `--run-id`, chương trình tạo ID mới và in ID trong JSON kết quả.
 
 Lần đầu, chương trình gọi `HfApi.dataset_info` để xác minh revision tồn tại và
@@ -80,7 +109,7 @@ Thư viện dùng cấu hình xác thực Hugging Face sẵn có nếu cần; h�
 Kết quả được in ra stdout và ghi tại:
 
 ```text
-var/bronze/runs/bronze-001/source-lock.json
+s3://bronze/runs/bronze-001/source-lock.json
 ```
 
 Các trường chính:
@@ -97,10 +126,12 @@ Chạy lại cùng lệnh và `run_id` sẽ đọc nguyên hồ sơ đã lưu, k
 không thay commit hoặc thời điểm chốt. Cấu hình phải khớp hồ sơ cũ; muốn đổi nguồn
 hoặc revision, tạo run mới. Hồ sơ hỏng bị từ chối, không tự ghi đè.
 
-Hồ sơ được ghi qua tệp tạm rồi thay tên nguyên tử. Khóa `flock` theo run ngăn hai
-worker trên cùng filesystem cùng chốt các commit khác nhau. Nếu lỗi trước khi hồ
-sơ được công bố thì bước 1 chưa hoàn tất; chạy lại có thể resolve nguồn lại.
-`--runs-dir` cho phép chọn thư mục khác; không dùng cơ chế này như khóa object storage.
+Hồ sơ được serialize thành byte UTF-8 trong RAM rồi ghi bằng `PutObject` với
+`If-None-Match: *`, chỉ tạo object khi key chưa tồn tại. Không dùng file tạm,
+`flock` hoặc rename local. Nếu hai worker cùng bắt đầu, có thể có hai yêu cầu
+Hugging Face nhưng chỉ một hồ sơ được công bố; cả hai đọc lại hồ sơ thắng để
+dùng cùng commit. Nếu kết quả ghi không rõ do lỗi mạng, chạy lại cùng run ID sẽ
+đọc hồ sơ đã công bố nếu có. Không có cơ chế fallback sang local.
 
 Tên config được kiểm tra theo phạm vi nội bộ. Việc đối chiếu config với tệp thực
 tế tại commit, lấy dung lượng và checksum thuộc bước lập kế hoạch tiếp theo.
@@ -125,7 +156,7 @@ còn khớp `current_v1` sẽ chặn công bố kế hoạch.
 Kế hoạch được in ra stdout và lưu tại:
 
 ```text
-var/bronze/runs/bronze-001/ingestion-plan.json
+s3://bronze/runs/bronze-001/ingestion-plan.json
 ```
 
 Kế hoạch chứa các đường dẫn nguồn, dung lượng/hash **dự kiến**, schema và số dòng
@@ -133,8 +164,10 @@ Kế hoạch chứa các đường dẫn nguồn, dung lượng/hash **dự ki�
 `planned_at` theo UTC. Metadata dùng để lập kế hoạch được giữ trong
 `source_metadata` ngay trong JSON; không cần thêm file bằng chứng riêng ở bước này.
 `source_lock_sha256` liên kết kế hoạch với đúng nội dung hồ sơ nguồn đã đọc.
-`storage_path` tương đối so với thư mục chứa kế hoạch, ví dụ
-`metadata/metadata.parquet`; đây mới là nơi dự định lưu, chưa tạo file dữ liệu.
+Kế hoạch dùng `plan_version: 2`, có trường `storage` chứa backend, bucket và prefix.
+`source_lock_ref` là URI S3 đầy đủ. `storage_path` là object key đầy đủ trong bucket,
+ví dụ `runs/bronze-001/metadata/metadata.parquet`; đây mới là nơi dự định lưu,
+chưa tạo file dữ liệu. `source-lock.json` vẫn dùng `record_version: 1`.
 
 Policy mặc định là tải tối đa một file đồng thời, tối đa ba attempt cho mỗi file
 (tính cả lần đầu). Có thể chỉ định khi lập kế hoạch lần đầu:
@@ -149,10 +182,15 @@ Schema/số dòng chưa được tự đo từ Parquet và chưa được coi l�
 
 Chạy lại cùng run và policy sẽ kiểm tra rồi dùng nguyên kế hoạch cũ, không gọi
 nguồn, không cập nhật thời điểm và không ghi đè. Hồ sơ nguồn thay đổi, kế hoạch
-hỏng hoặc policy khác sẽ bị từ chối. Khóa `.plan.lock` phối hợp các tiến trình
-lập kế hoạch trên cùng filesystem Linux; kế hoạch được công bố bằng ghi tệp tạm
-rồi thay tên nguyên tử. Bước 2 không sửa `source-lock.json` và không chạy bước 1
-thay người dùng khi hồ sơ nguồn còn thiếu.
+hỏng hoặc policy khác sẽ bị từ chối. Kế hoạch cũng được công bố bằng conditional
+PUT rồi đọc lại để kiểm tra hồ sơ thực sự được lưu. Bước 2 không sửa
+`source-lock.json` và không chạy bước 1 thay người dùng khi hồ sơ nguồn còn thiếu.
+
+YAML vẫn là cấu hình đầu vào local. Tham số `--runs-dir` và đối số Python
+`runs_dir` đã được bỏ; các hàm nhận `store` để truyền kết nối MinIO hoặc mock
+trong kiểm thử. Các hồ sơ cũ trong `var/bronze/runs` không được tự di chuyển,
+xóa hoặc dùng làm fallback. Hãy tạo run mới trên MinIO; kế hoạch local phiên bản
+1 không tương thích trực tiếp với đường dẫn S3 của phiên bản 2.
 
 ## Kiểm tra
 
@@ -162,11 +200,20 @@ Kiểm thử riêng bước 2, chạy offline:
 .venv/bin/python -m unittest discover -s tests -p 'test_plan.py' -v
 ```
 
-Chạy toàn bộ kiểm thử:
+Chạy toàn bộ kiểm thử offline (hai bài tích hợp MinIO được bỏ qua):
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Bộ kiểm tra chạy offline, mô phỏng nguồn đổi commit, chạy lại, worker đồng thời,
-lỗi mạng, hồ sơ hỏng và ghi hồ sơ bị gián đoạn.
+Chạy thêm kiểm thử với MinIO thật, bucket được tạo sẵn:
+
+```bash
+BRONZE_TEST_MINIO=1 .venv/bin/python -m unittest discover -s tests -v
+```
+
+Hai bài tích hợp tạo object trong prefix `tests/<uuid>/runs/` rồi dọn chính các
+object đó. Các bài còn lại mô phỏng S3/Hugging Face, kiểm tra chạy lại, ghi đồng
+thời, checksum hồ sơ, cấu hình sai, lỗi mạng và từ chối ghi đè. Bài tích hợp dùng
+metadata Hugging Face giả lập; lần chạy CLI với nguồn thật được ghi riêng trong
+[báo cáo chuyển MinIO](docs/minio-migration-report.md).

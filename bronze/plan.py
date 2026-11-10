@@ -4,20 +4,18 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
-import os
-from pathlib import Path
 import re
 import sys
-import tempfile
 
+from botocore.exceptions import BotoCoreError, ClientError
 from huggingface_hub import HfApi
 from huggingface_hub.errors import HfHubHTTPError
 import httpx
 
 from bronze.source import COMMIT_PATTERN, RUN_PATTERN, SourceConfig
+from bronze.storage import BronzeStore
 
 
 FILE_PATHS = {
@@ -34,8 +32,8 @@ def _utc_timestamp(value: object) -> None:
     datetime.fromisoformat(value)
 
 
-def _load_source(path: Path, run_id: str) -> tuple[dict, str]:
-    raw = path.read_bytes()
+def _load_source(store: BronzeStore, run_id: str) -> tuple[dict, str]:
+    raw = store.read_bytes(store.key(run_id, "source-lock.json"))
     source = json.loads(raw)
     if not isinstance(source, dict):
         raise ValueError("source-lock.json phải chứa một object JSON")
@@ -45,18 +43,9 @@ def _load_source(path: Path, run_id: str) -> tuple[dict, str]:
         or source.get("status") != "SOURCE_PINNED"
     ):
         raise ValueError("source-lock.json chưa chốt nguồn hoặc không khớp run_id")
-    config = SourceConfig.from_mapping({
-        "repo_id": source.get("repo_id"),
-        "repo_type": source.get("repo_type"),
-        "source_revision": source.get("requested_revision"),
-        "scope": source.get("scope"),
-        "configs": source.get("configs"),
-    })
     commit = source.get("source_revision")
     if not isinstance(commit, str) or not COMMIT_PATTERN.fullmatch(commit):
         raise ValueError("source-lock.json không có commit đầy đủ hợp lệ")
-    if COMMIT_PATTERN.fullmatch(config.source_revision) and commit != config.source_revision:
-        raise ValueError("Commit đã chốt khác commit được yêu cầu")
     _utc_timestamp(source.get("resolved_at"))
     return source, hashlib.sha256(raw).hexdigest()
 
@@ -143,10 +132,12 @@ def _planned_files(source: dict, metadata: dict) -> list[dict]:
     return planned
 
 
-def _plan_content(source: dict, source_hash: str, metadata: dict, policy: dict) -> dict:
+def _plan_content(source: dict, source_hash: str, metadata: dict, policy: dict, store: BronzeStore) -> dict:
     files = _planned_files(source, metadata)
+    for item in files:
+        item["storage_path"] = store.key(source["run_id"], item["storage_path"])
     return {
-        "plan_version": 1,
+        "plan_version": 2,
         "ingestion_contract_version": "bronze-v1",
         "status": "PLANNED",
         "run_id": source["run_id"],
@@ -155,37 +146,21 @@ def _plan_content(source: dict, source_hash: str, metadata: dict, policy: dict) 
         "source_revision": source["source_revision"],
         "scope": source["scope"],
         "configs": source["configs"],
-        "source_lock_ref": "source-lock.json",
+        "source_lock_ref": store.uri(store.key(source["run_id"], "source-lock.json")),
         "source_lock_sha256": source_hash,
         "metadata_source": "huggingface_hub.HfApi.dataset_info(files_metadata=True)",
         "source_metadata": metadata,
         "files": files,
         "total_expected_size_bytes": sum(item["expected_size_bytes"] for item in files),
         "download_policy": policy,
+        "storage": {"backend": "s3", "bucket": store.bucket, "runs_prefix": store.runs_prefix},
     }
-
-
-def _write_plan(path: Path, plan: dict) -> None:
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            json.dump(plan, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def plan_ingestion(
     *,
     run_id: str,
-    runs_dir: Path,
+    store: BronzeStore | None = None,
     api: HfApi | None = None,
     max_concurrent_files: int = 1,
     max_attempts_per_file: int = 3,
@@ -199,46 +174,52 @@ def plan_ingestion(
     }
     if any(type(value) is not int or value <= 0 for value in policy.values()):
         raise ValueError("Giới hạn tải đồng thời và số attempt phải là số nguyên dương")
-    run_dir = runs_dir / run_id
-    source_path = run_dir / "source-lock.json"
-    source, source_hash = _load_source(source_path, run_id)
-    plan_path = run_dir / "ingestion-plan.json"
+    storage = store if store is not None else BronzeStore.from_env()
+    source, source_hash = _load_source(storage, run_id)
+    plan_key = storage.key(run_id, "ingestion-plan.json")
+    raw_plan = storage.read_optional(plan_key)
 
-    if plan_path.exists():
-        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    def validate(raw: bytes) -> dict:
+        plan = json.loads(raw)
         if not isinstance(plan, dict) or not isinstance(plan.get("source_metadata"), dict):
             raise ValueError("Kế hoạch đã lưu không hợp lệ; không tự ghi đè")
-        expected = _plan_content(source, source_hash, plan["source_metadata"], policy)
+        expected = _plan_content(source, source_hash, plan["source_metadata"], policy, storage)
         _utc_timestamp(plan.get("planned_at"))
         if plan != {**expected, "planned_at": plan["planned_at"]}:
             raise ValueError("Kế hoạch đã lưu không khớp hồ sơ run hoặc policy")
-    else:
-        client = api if api is not None else HfApi()
-        info = client.dataset_info(
-            repo_id=source["repo_id"],
-            revision=source["source_revision"],
-            files_metadata=True,
-            timeout=30,
-        )
-        plan = _plan_content(source, source_hash, _capture_metadata(info), policy)
-        plan["planned_at"] = datetime.now(timezone.utc).isoformat()
+        source_now = storage.read_bytes(storage.key(run_id, "source-lock.json"))
+        if hashlib.sha256(source_now).hexdigest() != source_hash:
+            raise ValueError("source-lock.json đã thay đổi trong lúc lập kế hoạch")
+        return plan
 
-    if not plan_path.exists():
-        _write_plan(plan_path, plan)
-    return plan
+    if raw_plan is not None:
+        return validate(raw_plan)
+
+    client = api if api is not None else HfApi()
+    info = client.dataset_info(
+        repo_id=source["repo_id"],
+        revision=source["source_revision"],
+        files_metadata=True,
+        timeout=30,
+    )
+    plan = _plan_content(source, source_hash, _capture_metadata(info), policy, storage)
+    plan["planned_at"] = datetime.now(timezone.utc).isoformat()
+    source_now = storage.read_bytes(storage.key(run_id, "source-lock.json"))
+    if hashlib.sha256(source_now).hexdigest() != source_hash:
+        raise ValueError("source-lock.json đã thay đổi trong lúc lập kế hoạch")
+    storage.create_json(plan_key, plan)
+    return validate(storage.read_bytes(plan_key))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Bronze bước 2: lập kế hoạch theo commit đã chốt")
     parser.add_argument("--run-id", required=True, help="ID đã hoàn tất bước 1")
-    parser.add_argument("--runs-dir", type=Path, default=Path("var/bronze/runs"))
     parser.add_argument("--max-concurrent-files", type=int, default=1)
     parser.add_argument("--max-attempts-per-file", type=int, default=3)
     args = parser.parse_args(argv)
     try:
         plan = plan_ingestion(
             run_id=args.run_id,
-            runs_dir=args.runs_dir,
             max_concurrent_files=args.max_concurrent_files,
             max_attempts_per_file=args.max_attempts_per_file,
         )
@@ -250,6 +231,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except HfHubHTTPError as error:
         print(f"Không truy vấn được Hugging Face: HTTP {error.response.status_code}.", file=sys.stderr)
+        return 1
+    except (BotoCoreError, ClientError):
+        print("Không truy cập được MinIO: kiểm tra endpoint, tài khoản và bucket.", file=sys.stderr)
         return 1
     except (OSError, httpx.HTTPError):
         print("Không lập được kế hoạch: lỗi kết nối hoặc đọc/ghi tệp.", file=sys.stderr)

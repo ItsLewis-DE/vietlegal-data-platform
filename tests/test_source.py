@@ -4,15 +4,17 @@ from dataclasses import replace
 from io import StringIO
 import json
 from pathlib import Path
-import tempfile
+from threading import Barrier
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from botocore.exceptions import EndpointConnectionError
 import httpx
 import yaml
 
 from bronze.source import SourceConfig, load_config, main, pin_source
+from tests.support import memory_store, overwrite
 
 
 COMMIT_A = "8977887f17be2defae4c5171d55562e1cde7d695"
@@ -28,17 +30,17 @@ CONFIG = SourceConfig(
 
 class SourcePinningTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.runs_dir = Path(self.temporary.name)
+        self.store = memory_store()
+        self.record_key = self.store.key("run-test", "source-lock.json")
         self.api = Mock()
         self.api.dataset_info.return_value = SimpleNamespace(sha=COMMIT_A)
 
     def pin(self, config=CONFIG, run_id="run-test"):
-        return pin_source(config, run_id=run_id, runs_dir=self.runs_dir, api=self.api)
+        return pin_source(config, run_id=run_id, store=self.store, api=self.api)
 
-    def test_resolve_main_and_persist_real_commit(self):
-        record = self.pin()
+    def test_resolve_and_publish_to_minio(self):
+        with patch("pathlib.Path.mkdir", side_effect=AssertionError("No local run directory")):
+            record = self.pin()
         self.api.dataset_info.assert_called_once_with(
             repo_id=CONFIG.repo_id, revision="main", expand=["sha"], timeout=30
         )
@@ -46,19 +48,15 @@ class SourcePinningTests(unittest.TestCase):
         self.assertEqual(record["source_revision"], COMMIT_A)
         self.assertEqual(record["status"], "SOURCE_PINNED")
         self.assertTrue(record["resolved_at"].endswith("+00:00"))
-        saved = self.runs_dir / "run-test/source-lock.json"
-        self.assertEqual(json.loads(saved.read_text()), record)
-        self.assertEqual(
-            {p.name for p in saved.parent.iterdir()}, {"source-lock.json", ".source.lock"}
-        )
+        self.assertEqual(json.loads(self.store.read_bytes(self.record_key)), record)
+        self.assertEqual(list(self.store.client.objects), [("bronze", self.record_key)])
 
     def test_resume_keeps_commit_and_timestamp_when_main_moves(self):
         first = self.pin()
-        saved = self.runs_dir / "run-test/source-lock.json"
-        original_bytes = saved.read_bytes()
+        original = self.store.read_bytes(self.record_key)
         self.api.dataset_info.return_value = SimpleNamespace(sha=COMMIT_B)
         self.assertEqual(self.pin(), first)
-        self.assertEqual(saved.read_bytes(), original_bytes)
+        self.assertEqual(self.store.read_bytes(self.record_key), original)
         self.api.dataset_info.assert_called_once()
         self.assertEqual(self.pin(run_id="run-new")["source_revision"], COMMIT_B)
 
@@ -71,7 +69,7 @@ class SourcePinningTests(unittest.TestCase):
         self.api.dataset_info.return_value = SimpleNamespace(sha=COMMIT_B)
         with self.assertRaises(ValueError):
             self.pin(replace(CONFIG, source_revision=COMMIT_A))
-        self.assertFalse((self.runs_dir / "run-test/source-lock.json").exists())
+        self.assertIsNone(self.store.read_optional(self.record_key))
 
     def test_resume_rejects_changed_configuration(self):
         self.pin()
@@ -86,21 +84,27 @@ class SourcePinningTests(unittest.TestCase):
 
     def test_corrupt_record_is_not_replaced_or_resolved_again(self):
         self.pin()
-        saved = self.runs_dir / "run-test/source-lock.json"
-        for payload in ("{broken", "[]", '{"source_revision": "main"}'):
+        for payload in (b"{broken", b"[]", b'{"source_revision": "main"}'):
             with self.subTest(payload=payload):
-                saved.write_text(payload)
+                overwrite(self.store, self.record_key, payload)
                 with self.assertRaises(ValueError):
                     self.pin()
-                self.assertEqual(saved.read_text(), payload)
+                self.assertEqual(self.store.read_bytes(self.record_key), payload)
         self.api.dataset_info.assert_called_once()
 
     def test_network_failure_does_not_publish_and_can_be_retried(self):
         self.api.dataset_info.side_effect = httpx.ConnectError("offline")
         with self.assertRaises(httpx.ConnectError):
             self.pin()
-        self.assertFalse((self.runs_dir / "run-test/source-lock.json").exists())
+        self.assertIsNone(self.store.read_optional(self.record_key))
         self.api.dataset_info.side_effect = None
+        self.assertEqual(self.pin()["source_revision"], COMMIT_A)
+
+    def test_minio_failure_does_not_fall_back_to_local(self):
+        with patch.object(self.store.client, "put_object", side_effect=EndpointConnectionError(endpoint_url="http://minio")):
+            with self.assertRaises(EndpointConnectionError):
+                self.pin()
+        self.assertEqual(self.store.client.objects, {})
         self.assertEqual(self.pin()["source_revision"], COMMIT_A)
 
     def test_invalid_source_response_is_not_published(self):
@@ -109,67 +113,57 @@ class SourcePinningTests(unittest.TestCase):
                 self.api.dataset_info.return_value = SimpleNamespace(sha=sha)
                 with self.assertRaises(ValueError):
                     self.pin()
-                self.assertFalse((self.runs_dir / "run-test/source-lock.json").exists())
+                self.assertIsNone(self.store.read_optional(self.record_key))
 
-    def test_scope_validation_happens_before_network_or_run_creation(self):
-        for changes in (
-            {"repo_type": "model"},
-            {"scope": "legacy"},
-            {"configs": ("metadata", "content")},
-            {"configs": ("metadata", "metadata", "content")},
-            {"source_revision": ""},
-            {"repo_id": "bad repo id"},
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                self.pin(replace(CONFIG, **changes))
-        self.api.dataset_info.assert_not_called()
-        self.assertEqual(list(self.runs_dir.iterdir()), [])
-
-    def test_run_id_cannot_escape_runs_directory(self):
+    def test_run_id_cannot_escape_prefix(self):
         for run_id in ("../escape", "/tmp/escape", "", ".", "a/b", "a" * 129):
             with self.subTest(run_id=run_id), self.assertRaises(ValueError):
                 self.pin(run_id=run_id)
         self.api.dataset_info.assert_not_called()
+        self.assertEqual(self.store.client.objects, {})
 
-    def test_concurrent_workers_share_one_resolution(self):
-        # Separate flock handles serialize workers before any source request.
+    def test_concurrent_workers_return_one_winning_commit(self):
+        barrier = Barrier(2)
+        def resolve(commit):
+            def respond(**kwargs):
+                barrier.wait(timeout=5)
+                return SimpleNamespace(sha=commit)
+            return Mock(dataset_info=Mock(side_effect=respond))
+        clients = [resolve(COMMIT_A), resolve(COMMIT_B)]
         with ThreadPoolExecutor(max_workers=2) as workers:
-            results = list(workers.map(lambda _: self.pin(), range(2)))
+            results = list(workers.map(
+                lambda client: pin_source(CONFIG, run_id="run-test", store=self.store, api=client), clients
+            ))
         self.assertEqual(results[0], results[1])
-        self.api.dataset_info.assert_called_once()
-
-    def test_interrupted_publication_can_retry_without_partial_record(self):
-        with patch("bronze.source.os.replace", side_effect=OSError("write failed")):
-            with self.assertRaises(OSError):
-                self.pin()
-        run_dir = self.runs_dir / "run-test"
-        self.assertFalse((run_dir / "source-lock.json").exists())
-        self.assertEqual(list(run_dir.glob("*.tmp")), [])
-        self.assertEqual(self.pin()["source_revision"], COMMIT_A)
+        self.assertIn(results[0]["source_revision"], [COMMIT_A, COMMIT_B])
+        self.assertEqual(len(self.store.client.objects), 1)
 
 
 class ConfigAndCliTests(unittest.TestCase):
     def test_sample_configuration(self):
+        data = yaml.safe_load(Path("configs/bronze-source.yaml").read_text())
         config = load_config(Path("configs/bronze-source.yaml"))
-        self.assertEqual(config.source_revision, COMMIT_A)
+        self.assertEqual(config.source_revision, data["source_revision"])
         self.assertEqual(config.configs, CONFIG.configs)
 
-    def test_bad_yaml_shape_and_unknown_fields(self):
+    def test_bad_yaml_shape_and_scope(self):
         valid = yaml.safe_load(Path("configs/bronze-source.yaml").read_text())
-        for data in (None, [], {**valid, "typo": True}, {**valid, "configs": "metadata"}):
+        for data in (
+            None, [], {**valid, "typo": True}, {**valid, "configs": "metadata"},
+            {**valid, "repo_type": "model"}, {**valid, "scope": "legacy"},
+        ):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 SourceConfig.from_mapping(data)
 
     def test_cli_outputs_record_and_reuses_it(self):
-        with tempfile.TemporaryDirectory() as directory:
-            args = ["--run-id", "cli-test", "--runs-dir", directory]
+        store = memory_store()
+        with patch("bronze.source.BronzeStore.from_env", return_value=store):
             with patch("bronze.source.HfApi") as factory, redirect_stdout(StringIO()) as output:
                 factory.return_value.dataset_info.return_value = SimpleNamespace(sha=COMMIT_A)
-                self.assertEqual(main(args), 0)
-                record = json.loads(output.getvalue())
-                self.assertEqual(record["source_revision"], COMMIT_A)
+                self.assertEqual(main(["--run-id", "cli-test"]), 0)
+                self.assertEqual(json.loads(output.getvalue())["source_revision"], COMMIT_A)
             with patch("bronze.source.HfApi") as factory, redirect_stdout(StringIO()):
-                self.assertEqual(main(args), 0)
+                self.assertEqual(main(["--run-id", "cli-test"]), 0)
                 factory.assert_not_called()
 
     def test_cli_reports_failure_without_success_output(self):

@@ -1,22 +1,22 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
-import fcntl
 import json
-import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 from uuid import uuid4
 
+from botocore.exceptions import BotoCoreError, ClientError
 from huggingface_hub import HfApi
 from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.utils import validate_repo_id
 import httpx
 import yaml
+
+from bronze.storage import Storage
 
 
 CURRENT_CONFIGS = frozenset({"metadata", "content", "relationships"})
@@ -63,8 +63,8 @@ def load_config(path: Path) -> SourceConfig:
     return SourceConfig.from_mapping(yaml.safe_load(path.read_text(encoding="utf-8")))
 
 
-def _read_record(path: Path, config: SourceConfig, run_id: str) -> dict:
-    record = json.loads(path.read_text(encoding="utf-8"))
+def _read_record(raw: bytes, config: SourceConfig, run_id: str) -> dict:
+    record = json.loads(raw)
     expected = {
         "record_version": 1,
         "run_id": run_id,
@@ -89,40 +89,20 @@ def _read_record(path: Path, config: SourceConfig, run_id: str) -> dict:
     return record
 
 
-def _write_record(path: Path, record: dict) -> None:
-    # Only the holder of this run's lock can publish. A reader either sees the
-    # complete old record or the complete new record, never partially written JSON.
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            json.dump(record, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
 def pin_source(
     config: SourceConfig,
     *,
     run_id: str,
-    runs_dir: Path,
+    store: Storage | None = None,
     api: HfApi | None = None,
 ) -> dict:
     if not RUN_PATTERN.fullmatch(run_id):
         raise ValueError("run_id chỉ được chứa chữ, số, dấu - hoặc _, tối đa 128 ký tự")
-    run_dir = runs_dir / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    record_path = run_dir / "source-lock.json"
-
-    if record_path.exists():
-        return _read_record(record_path, config, run_id)
+    storage = store if store is not None else Storage.from_env()
+    record_key = storage.key(run_id, "source-lock.json")
+    raw = storage.read_optional(record_key)
+    if raw is not None:
+        return _read_record(raw, config, run_id)
 
     client = api if api is not None else HfApi()
     info = client.dataset_info(
@@ -149,7 +129,9 @@ def pin_source(
         "resolved_at": datetime.now(timezone.utc).isoformat(),
         "status": "SOURCE_PINNED",
     }
-    _write_record(record_path, record)
+    storage.create_json(record_key, record)
+    # Re-read the published record. Concurrent callers may have resolved main to
+    # different commits, but they all return the record that actually won the PUT.
     return record
 
 
@@ -157,19 +139,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Bronze bước 1: chốt nguồn và commit")
     parser.add_argument("--config", type=Path, default=Path("configs/bronze-source.yaml"))
     parser.add_argument("--run-id", default=None, help="Dùng lại ID cũ để đọc commit đã chốt")
-    parser.add_argument("--runs-dir", type=Path, default=Path("var/bronze/runs"))
     args = parser.parse_args(argv)
     try:
         record = pin_source(
             load_config(args.config),
             run_id=args.run_id if args.run_id is not None else f"run-{uuid4().hex}",
-            runs_dir=args.runs_dir,
         )
-    except (OSError, ValueError, yaml.YAMLError, HfHubHTTPError, httpx.HTTPError):
+    except (OSError, ValueError, yaml.YAMLError, HfHubHTTPError, httpx.HTTPError, BotoCoreError, ClientError):
         # Avoid echoing exception text that might contain credential-bearing URLs.
         print(
             "Không chốt được nguồn: kiểm tra cấu hình, hồ sơ run, quyền truy cập "
-            "và kết nối Hugging Face. Hồ sơ đã có không bị ghi đè.",
+            "và kết nối Hugging Face/MinIO. Hồ sơ đã có không bị ghi đè.",
             file=sys.stderr,
         )
         return 1
