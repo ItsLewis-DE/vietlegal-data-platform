@@ -132,7 +132,7 @@ def pin_source(
     storage.create_json(record_key, record)
     # Re-read the published record. Concurrent callers may have resolved main to
     # different commits, but they all return the record that actually won the PUT.
-    return record
+    return _read_record(storage.read_bytes(record_key), config, run_id)
 
 
 def main(argv: list[str] | None = None) -> int:

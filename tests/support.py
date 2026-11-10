@@ -19,12 +19,12 @@ class MemoryS3:
                 raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
             return {"Body": BytesIO(self.objects[Bucket, Key])}
 
-    def put_object(self, *, Bucket, Key, Body, ContentType, IfNoneMatch):
+    def put_object(self, *, Bucket, Key, Body, ContentType, IfNoneMatch, ContentLength=None):
         assert IfNoneMatch == "*"
         with self.lock:
             if (Bucket, Key) in self.objects:
                 raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-            self.objects[Bucket, Key] = Body
+            self.objects[Bucket, Key] = Body.read() if hasattr(Body, "read") else Body
         return {}
 
 

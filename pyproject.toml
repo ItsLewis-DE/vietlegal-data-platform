@@ -13,11 +13,13 @@ dependencies = [
     "huggingface-hub>=1.0,<2",
     "httpx>=0.28,<1",
     "PyYAML>=6.0,<7",
+    "pyarrow>=22,<27",
 ]
 
 [project.scripts]
 bronze-source = "bronze.source:main"
 bronze-plan = "bronze.plan:main"
+bronze-download = "bronze.download:main"
 
 [tool.setuptools.packages.find]
 include = ["bronze*"]

@@ -1,5 +1,7 @@
 from io import BytesIO
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 import unittest
 
@@ -16,6 +18,31 @@ def client_error(code):
 
 
 class StorageTests(unittest.TestCase):
+    def test_binary_reads_are_bounded_and_close_on_early_stop(self):
+        body = BytesIO(b"abcdefgh")
+        client = Mock(get_object=Mock(return_value={"Body": body}))
+        chunks = BronzeStore(client).iter_bytes("payload", chunk_size=3)
+        self.assertEqual(next(chunks), b"abc")
+        chunks.close()
+        self.assertTrue(body.closed)
+
+    def test_binary_upload_rewinds_after_conditional_conflict(self):
+        client = Mock()
+        received = []
+        def upload(**kwargs):
+            self.assertEqual(kwargs["IfNoneMatch"], "*")
+            self.assertEqual(kwargs["ContentLength"], 7)
+            received.append(kwargs["Body"].read())
+            if len(received) == 1:
+                raise client_error("ConditionalRequestConflict")
+            return {}
+        client.put_object.side_effect = upload
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "payload"
+            path.write_bytes(b"payload")
+            self.assertTrue(BronzeStore(client).create_file("payload", path))
+        self.assertEqual(received, [b"payload", b"payload"])
+
     def test_s3_request_serializes_utf8_and_uses_conditional_put(self):
         client = boto3.client("s3", aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1")
         store = BronzeStore(client)

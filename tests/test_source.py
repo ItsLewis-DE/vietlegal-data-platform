@@ -157,7 +157,7 @@ class ConfigAndCliTests(unittest.TestCase):
 
     def test_cli_outputs_record_and_reuses_it(self):
         store = memory_store()
-        with patch("bronze.source.BronzeStore.from_env", return_value=store):
+        with patch("bronze.source.Storage.from_env", return_value=store):
             with patch("bronze.source.HfApi") as factory, redirect_stdout(StringIO()) as output:
                 factory.return_value.dataset_info.return_value = SimpleNamespace(sha=COMMIT_A)
                 self.assertEqual(main(["--run-id", "cli-test"]), 0)

@@ -14,7 +14,7 @@ from huggingface_hub import HfApi
 from huggingface_hub.errors import HfHubHTTPError
 import httpx
 
-from bronze.source import COMMIT_PATTERN, RUN_PATTERN, SourceConfig
+from bronze.source import COMMIT_PATTERN, RUN_PATTERN, SourceConfig, _read_record
 from bronze.storage import BronzeStore
 
 
@@ -47,6 +47,14 @@ def _load_source(store: BronzeStore, run_id: str) -> tuple[dict, str]:
     if not isinstance(commit, str) or not COMMIT_PATTERN.fullmatch(commit):
         raise ValueError("source-lock.json không có commit đầy đủ hợp lệ")
     _utc_timestamp(source.get("resolved_at"))
+    config = SourceConfig.from_mapping({
+        "repo_id": source.get("repo_id"),
+        "repo_type": source.get("repo_type"),
+        "source_revision": source.get("requested_revision"),
+        "scope": source.get("scope"),
+        "configs": source.get("configs"),
+    })
+    _read_record(raw, config, run_id)
     return source, hashlib.sha256(raw).hexdigest()
 
 

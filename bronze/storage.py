@@ -1,9 +1,10 @@
-"""Read/write Bronze JSON objects directly in MinIO through the S3 API."""
+"""Read/write Bronze objects in MinIO, with create-only publication."""
 
 from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import re
 
 import boto3
@@ -71,6 +72,10 @@ class Storage:
         return f"s3://{self.bucket}/{key}"
 
     def read_bytes(self, key: str) -> bytes:
+        return b"".join(self.iter_bytes(key))
+
+    def iter_bytes(self, key: str, chunk_size: int = 1024 * 1024):
+        """Stream a binary object and close the response, including on errors."""
         try:
             response = self.client.get_object(Bucket=self.bucket, Key=key)
         except ClientError as error:
@@ -81,7 +86,8 @@ class Storage:
             raise
         body = response["Body"]
         try:
-            return body.read()
+            while chunk := body.read(chunk_size):
+                yield chunk
         finally:
             body.close()
 
@@ -116,3 +122,35 @@ class Storage:
                     continue
                 raise
         raise RuntimeError("Không công bố được object MinIO")
+
+    def create_file(self, key: str, path: Path) -> bool:
+        """Upload a seekable local file using a single conditional PUT.
+
+        Current source files fit within the conservative 5 GiB single-PUT limit.
+        Do not silently switch to an unconditional multipart upload helper.
+        """
+        size = path.stat().st_size
+        if size > 5 * 1024**3:
+            raise ValueError("Tệp vượt giới hạn PUT đơn 5 GiB; cần triển khai multipart")
+        with path.open("rb") as body:
+            for attempt in range(3):
+                body.seek(0)
+                try:
+                    self.client.put_object(
+                        Bucket=self.bucket, Key=key, Body=body,
+                        ContentLength=size, ContentType="application/octet-stream",
+                        IfNoneMatch="*",
+                    )
+                    return True
+                except ClientError as error:
+                    code = error.response["Error"]["Code"]
+                    if code == "PreconditionFailed":
+                        return False
+                    if code == "ConditionalRequestConflict" and attempt < 2:
+                        continue
+                    raise
+        raise RuntimeError("Không upload được object MinIO")
+
+
+# Keep existing step-2 clients working after the Storage rename.
+BronzeStore = Storage

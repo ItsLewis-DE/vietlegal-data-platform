@@ -1,8 +1,9 @@
 # RAG Office
 
-Hiện đã triển khai **Bronze bước 1: chốt nguồn và commit** và **bước 2: lập kế
-hoạch tệp** theo [thiết kế Bronze](docs/bronze-ingestion-flow.md). Các bước tải
-Parquet, xác minh checksum thực nhận, manifest COMPLETE và bàn giao Silver chưa triển khai.
+Hiện đã triển khai **Bronze bước 1: chốt nguồn và commit**, **bước 2: lập kế
+hoạch tệp** và **bước 4: tải qua file tạm local, upload và xác minh object MinIO**
+theo [thiết kế Bronze](docs/bronze-ingestion-flow.md). Đối chiếu nghiệp vụ/schema
+ở bước 5, manifest COMPLETE và bàn giao Silver chưa triển khai.
 
 ## Cài đặt
 
@@ -192,6 +193,81 @@ trong kiểm thử. Các hồ sơ cũ trong `var/bronze/runs` không được t�
 xóa hoặc dùng làm fallback. Hãy tạo run mới trên MinIO; kế hoạch local phiên bản
 1 không tương thích trực tiếp với đường dẫn S3 của phiên bản 2.
 
+## Chạy bước 4 — tải tệp vào MinIO
+
+Run phải có `source-lock.json` và `ingestion-plan.json` phiên bản 2. Cài lại package
+để nhận PyArrow và lệnh mới (nếu dùng uv: `uv pip install --python .venv/bin/python -e .`).
+
+```bash
+.venv/bin/bronze-download --run-id bronze-001
+```
+
+Cũng có thể chạy `.venv/bin/python -m bronze.download --run-id bronze-001`.
+Chọn ổ đĩa chứa file tạm bằng `--temp-dir /duong/dan/da-ton-tai`; mặc định dùng
+thư mục tạm của hệ thống. Cần đủ chỗ cho các file đang xử lý đồng thời, cộng
+những bản tạm thất bại còn giữ lại.
+
+Lệnh đọc kế hoạch từ MinIO, tải nguyên byte theo commit đã chốt vào file tạm,
+so dung lượng/SHA-256 và đọc footer Parquet. Sau đó upload bằng conditional PUT
+vào đúng `storage_path`, GET object đích để đo lại toàn bộ size/hash. Chỉ khi
+object đích khớp bản local đã kiểm tra mới ghi `VERIFIED` và xóa thư mục tạm
+của file đó. Kết quả footer ghi schema/số dòng quan sát được; không quét toàn bộ
+hàng hoặc đánh giá hợp đồng nghiệp vụ ở bước này.
+
+Ví dụ các object sau một lần tải thành công:
+
+```text
+s3://bronze/runs/bronze-001/
+├── metadata/metadata.parquet
+├── content/content.parquet
+├── relationships/relationships.parquet
+└── evidence/
+    ├── attempts/
+    │   ├── metadata-attempt-001.started.json
+    │   ├── metadata-attempt-001.json
+    │   ├── content-attempt-001.started.json
+    │   ├── content-attempt-001.json
+    │   ├── relationships-attempt-001.started.json
+    │   └── relationships-attempt-001.json
+    ├── checks/<execution_id>.json
+    └── file-checks.json
+```
+
+- `*.started.json` được tạo trước khi xử lý, giữ lượt thử bằng conditional create.
+  `*.json` tương ứng ghi kết quả `VERIFIED` hoặc `FAILED`, bước lỗi, mã lỗi,
+  phép đo và thời điểm. File kết quả không ghi đè lịch sử lần trước.
+- `checks/<execution_id>.json` tổng hợp kết quả mỗi lần gọi lệnh, cả thành công
+  lẫn thất bại; URI nằm trong `report_ref` của JSON in ra stdout.
+- `file-checks.json` chỉ được tạo khi đủ ba file đạt; giữ kết quả lần thành công
+  đầu tiên. Nó là bằng chứng lịch sử, không phải manifest COMPLETE hoặc quyền
+  cho Silver chạy. Các lần gọi sau vẫn đo lại object, không chỉ tin JSON cũ.
+
+Nếu tải/upload lỗi, retry theo `download_policy` với backoff/jitter. Ngân sách
+attempt tính trên cùng run và giữ qua các lần gọi lệnh; một lượt đã bắt đầu vẫn
+được tính nếu worker chết trước khi ghi kết quả. Không tự tăng ngân sách hoặc
+thay policy trong kế hoạch. Khi hết lượt và chưa có object hợp lệ, dùng run mới.
+Các request retry nội bộ của SDK vẫn có thể xảy ra trong một attempt.
+
+Chạy lại cùng lệnh sẽ GET và kiểm tra object đã có trước khi tải nguồn. Upload
+mất phản hồi nhưng object đã được ghi cũng được đối soát theo cách này. Nếu key
+đã có nhưng sai size/hash thì báo lỗi, giữ bằng chứng và không ghi đè; dùng run
+mới để nhận bản thay thế. Một lượt chỉ có `started.json` mà thiếu kết quả biểu
+thị lượt đang chạy hoặc đã bị gián đoạn; không tự nhận lại lượt đó. Các worker
+đồng thời dùng chung ngân sách và conditional PUT để tránh ghi đè.
+
+Bản local hợp lệ được dùng lại khi retry upload trong cùng lần gọi lệnh. Bản
+tải dở từ nguồn được tải lại từ đầu; phiên bản này chưa resume HTTP Range hoặc
+dò lại file tạm của lần gọi trước. Nếu file thất bại, thư mục tạm được giữ và
+đường dẫn nằm trong `local_path` của báo cáo để kiểm tra/dọn thủ công. Nếu byte
+khớp nguồn nhưng Parquet không đọc được, lưu thêm payload trong
+`evidence/failed/<attempt_id>/payload` để giữ bằng chứng trên MinIO.
+
+Mã thoát là `0` khi cả ba file `VERIFIED`, `1` khi có lỗi. Lỗi không chứa exception
+text hoặc URL ký tạm trong báo cáo. Nếu MinIO không ghi được bằng chứng hoặc
+nguồn/kế hoạch thay đổi giữa chừng, lệnh dừng với lỗi; không coi dữ liệu là đã
+công bố. Bước 4 chưa tải README riêng, chưa tạo manifest, chỉ mục snapshot hoặc
+bàn giao Silver. Upload hiện dùng PUT đơn cho file tối đa 5 GiB, chưa dùng multipart.
+
 ## Kiểm tra
 
 Kiểm thử riêng bước 2, chạy offline:
@@ -200,7 +276,7 @@ Kiểm thử riêng bước 2, chạy offline:
 .venv/bin/python -m unittest discover -s tests -p 'test_plan.py' -v
 ```
 
-Chạy toàn bộ kiểm thử offline (hai bài tích hợp MinIO được bỏ qua):
+Chạy toàn bộ kiểm thử offline (các bài tích hợp MinIO được bỏ qua):
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
@@ -212,8 +288,9 @@ Chạy thêm kiểm thử với MinIO thật, bucket được tạo sẵn:
 BRONZE_TEST_MINIO=1 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Hai bài tích hợp tạo object trong prefix `tests/<uuid>/runs/` rồi dọn chính các
-object đó. Các bài còn lại mô phỏng S3/Hugging Face, kiểm tra chạy lại, ghi đồng
-thời, checksum hồ sơ, cấu hình sai, lỗi mạng và từ chối ghi đè. Bài tích hợp dùng
-metadata Hugging Face giả lập; lần chạy CLI với nguồn thật được ghi riêng trong
+Các bài tích hợp tạo object trong prefix `tests/<uuid>/runs/` rồi dọn chính các
+object đó. Bài tải dùng HTTP server local, redirect thật và MinIO thật với Parquet
+mẫu nhỏ; không tải bộ dataset nguồn. Các bài offline mô phỏng S3/Hugging Face,
+kiểm tra chạy lại, giới hạn retry, mất phản hồi PUT, checksum sai, Parquet lỗi,
+cấu hình sai và từ chối ghi đè. Lần chạy CLI bước 1–2 với nguồn thật được ghi riêng trong
 [báo cáo chuyển MinIO](docs/minio-migration-report.md).
