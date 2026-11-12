@@ -2,8 +2,19 @@
 
 Hiện đã triển khai **Bronze bước 1: chốt nguồn và commit**, **bước 2: lập kế
 hoạch tệp** và **bước 4: tải qua file tạm local, upload và xác minh object MinIO**
-theo [thiết kế Bronze](docs/bronze-ingestion-flow.md). Đối chiếu nghiệp vụ/schema
-ở bước 5, manifest COMPLETE và bàn giao Silver chưa triển khai.
+theo [thiết kế Bronze](docs/bronze-ingestion-flow.md). Đã tạo `file-checks.json`
+khi đủ ba file đạt; consumer Silver, lịch sử build và kiểm tra nghiệp vụ/schema
+trong Silver chưa triển khai.
+
+Hướng phát triển toàn dự án và lộ trình Bronze → Silver → Gold → RAG kết hợp
+agent self-healing được trình bày trong [master plan](docs/master-plan.md).
+Các công việc tiếp theo, phụ thuộc và tiêu chí nghiệm thu được chia thành 7 phase
+trong [backlog triển khai](docs/implementation-roadmap.md).
+Plan dùng **Airflow** điều phối một DAG `max_active_runs=1`, `catchup=False`,
+**Spark/PySpark** xử lý batch; Silver nhận file checks và dùng lịch sử build
+để tránh xử lý trùng snapshot/phiên bản/phạm vi. Nền runtime P1-01/P1-02 có
+Airflow + DockerOperator và image Spark riêng; lịch sử build/nghiệp vụ Silver
+chưa triển khai. Cách chạy nằm trong [hướng dẫn runtime local](docs/local-runtime.md).
 
 ## Cài đặt
 
@@ -19,14 +30,16 @@ python3 -m venv .venv
 Yêu cầu Docker Engine và Docker Compose v2. Chuẩn bị cấu hình lần đầu:
 
 ```bash
-cp .env.example .env
-# Sửa MINIO_ROOT_PASSWORD trong .env (ít nhất 8 ký tự).
+python3 scripts/setup-local-env.py
+docker compose --profile tools build airflow-init spark-client
 docker compose up -d
 ```
 
-Compose khởi chạy MinIO, chờ healthcheck thành công rồi tạo bucket `bronze`
-(đổi qua `MINIO_BUCKET`). Service `minio-init` kết thúc với mã 0 khi tạo xong;
-chạy lại không xóa hoặc ghi đè bucket đã có. `.env` được bỏ qua bởi Git.
+Compose khởi chạy MinIO, PostgreSQL và Airflow. `minio-init` tạo các bucket
+`bronze/silver/gold/ops` và tài khoản ứng dụng; chạy lại giữ dữ liệu hiện có.
+Các service init kết thúc mã 0 khi hoàn tất. `.env` được bỏ qua bởi Git; script
+setup điền cấu hình còn thiếu và giữ giá trị đã có. Chi tiết database, quyền và
+DAG smoke ở [hướng dẫn runtime local](docs/local-runtime.md).
 
 | Mục | Giá trị mặc định |
 |---|---|
@@ -212,7 +225,7 @@ so dung lượng/SHA-256 và đọc footer Parquet. Sau đó upload bằng condi
 vào đúng `storage_path`, GET object đích để đo lại toàn bộ size/hash. Chỉ khi
 object đích khớp bản local đã kiểm tra mới ghi `VERIFIED` và xóa thư mục tạm
 của file đó. Kết quả footer ghi schema/số dòng quan sát được; không quét toàn bộ
-hàng hoặc đánh giá hợp đồng nghiệp vụ ở bước này.
+hàng hoặc kiểm tra quy tắc nghiệp vụ ở bước này.
 
 Ví dụ các object sau một lần tải thành công:
 
@@ -239,8 +252,10 @@ s3://bronze/runs/bronze-001/
 - `checks/<execution_id>.json` tổng hợp kết quả mỗi lần gọi lệnh, cả thành công
   lẫn thất bại; URI nằm trong `report_ref` của JSON in ra stdout.
 - `file-checks.json` chỉ được tạo khi đủ ba file đạt; giữ kết quả lần thành công
-  đầu tiên. Nó là bằng chứng lịch sử, không phải manifest COMPLETE hoặc quyền
-  cho Silver chạy. Các lần gọi sau vẫn đo lại object, không chỉ tin JSON cũ.
+  đầu tiên. Theo plan mới, đây là đầu vào consumer Silver dự kiến sau khi kiểm
+  tra khớp plan/source lock. Nó ghi bằng chứng byte/footer, chưa quét mọi hàng.
+  Các lần gọi download sau vẫn đo lại object, không chỉ tin JSON cũ; run cũ cần
+  kết quả xác minh mới trước khi dùng cho Silver. Consumer chưa được triển khai.
 
 Nếu tải/upload lỗi, retry theo `download_policy` với backoff/jitter. Ngân sách
 attempt tính trên cùng run và giữ qua các lần gọi lệnh; một lượt đã bắt đầu vẫn
@@ -265,8 +280,9 @@ khớp nguồn nhưng Parquet không đọc được, lưu thêm payload trong
 Mã thoát là `0` khi cả ba file `VERIFIED`, `1` khi có lỗi. Lỗi không chứa exception
 text hoặc URL ký tạm trong báo cáo. Nếu MinIO không ghi được bằng chứng hoặc
 nguồn/kế hoạch thay đổi giữa chừng, lệnh dừng với lỗi; không coi dữ liệu là đã
-công bố. Bước 4 chưa tải README riêng, chưa tạo manifest, chỉ mục snapshot hoặc
-bàn giao Silver. Upload hiện dùng PUT đơn cho file tối đa 5 GiB, chưa dùng multipart.
+công bố cho Silver. Bước 4 chưa tải README riêng hoặc gọi Silver. Plan mới
+không yêu cầu manifest/handoff Bronze riêng; DAG và lịch sử build còn cần
+triển khai. Upload hiện dùng PUT đơn cho file tối đa 5 GiB, chưa dùng multipart.
 
 ## Kiểm tra
 

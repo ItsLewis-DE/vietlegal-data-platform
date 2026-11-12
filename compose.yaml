@@ -5,6 +5,47 @@ x-minio-image: &minio-image
   build:
     context: ./docker/minio
 
+x-postgres-image: &postgres-image
+  image: postgres:16-bookworm@sha256:5264710be20f409750ac6dc4e5706dcef929c87e241605463f0f9aefa932a8d9
+
+x-db-passwords: &db-passwords
+  AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:?Run python3 scripts/setup-local-env.py}
+  SILVER_DB_PASSWORD: ${SILVER_DB_PASSWORD:?Run python3 scripts/setup-local-env.py}
+  GOLD_DB_PASSWORD: ${GOLD_DB_PASSWORD:?Run python3 scripts/setup-local-env.py}
+  READER_DB_PASSWORD: ${READER_DB_PASSWORD:?Run python3 scripts/setup-local-env.py}
+  CHECKPOINT_DB_PASSWORD: ${CHECKPOINT_DB_PASSWORD:?Run python3 scripts/setup-local-env.py}
+
+x-airflow-common: &airflow-common
+  image: rag-office-airflow:3.1.8-docker
+  build:
+    context: .
+    dockerfile: docker/airflow/Dockerfile
+  user: "50000:0"
+  environment: &airflow-environment
+    AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:?Run python3 scripts/setup-local-env.py}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: python /opt/rag-office/runtime/db_url.py
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__PARALLELISM: "2"
+    AIRFLOW__API__WORKERS: "1"
+    AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "1"
+    AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: "1"
+    AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Run python3 scripts/setup-local-env.py}
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: ${AIRFLOW_ADMIN_USER:-admin}:admin
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/state/simple-auth-passwords.json
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Run python3 scripts/setup-local-env.py}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_JWT_SECRET:?Run python3 scripts/setup-local-env.py}
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    SPARK_IMAGE: ${SPARK_IMAGE:-rag-office-spark:4.1.1}
+    RAG_DOCKER_NETWORK: ${RAG_DOCKER_NETWORK:-rag-office_default}
+  volumes:
+    - airflow-state:/opt/airflow/state
+    - airflow-logs:/opt/airflow/logs
+    - ./orchestration/dags:/opt/airflow/dags:ro
+
 services:
   minio:
     <<: *minio-image
@@ -35,11 +76,130 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
       MINIO_BUCKET: ${MINIO_BUCKET:-bronze}
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"
-        mc mb --ignore-existing "local/$${MINIO_BUCKET}"
+      MINIO_SILVER_BUCKET: ${MINIO_SILVER_BUCKET:-silver}
+      MINIO_GOLD_BUCKET: ${MINIO_GOLD_BUCKET:-gold}
+      MINIO_OPS_BUCKET: ${MINIO_OPS_BUCKET:-ops}
+      MINIO_SILVER_USER: ${MINIO_SILVER_USER:-rag-silver}
+      MINIO_SILVER_PASSWORD: ${MINIO_SILVER_PASSWORD:?Run python3 scripts/setup-local-env.py}
+      MINIO_GOLD_USER: ${MINIO_GOLD_USER:-rag-gold}
+      MINIO_GOLD_PASSWORD: ${MINIO_GOLD_PASSWORD:?Run python3 scripts/setup-local-env.py}
+    entrypoint: ["/bin/sh", "/bootstrap.sh"]
+    volumes:
+      - ./docker/minio/bootstrap.sh:/bootstrap.sh:ro
+
+  postgres:
+    <<: *postgres-image
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run python3 scripts/setup-local-env.py}
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  postgres-init:
+    <<: *postgres-image
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *db-passwords
+      PGHOST: postgres
+      PGUSER: postgres
+      PGDATABASE: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run python3 scripts/setup-local-env.py}
+    entrypoint: ["/bin/sh", "/bootstrap.sh"]
+    volumes:
+      - ./docker/postgres/bootstrap.sh:/bootstrap.sh:ro
+
+  airflow-init:
+    <<: *airflow-common
+    restart: "no"
+    depends_on:
+      postgres-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *airflow-environment
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Run python3 scripts/setup-local-env.py}
+    command: ["python", "/opt/rag-office/runtime/init.py"]
+
+  airflow-api:
+    <<: *airflow-common
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    command: ["api-server"]
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json, urllib.request; r=json.load(urllib.request.urlopen('http://localhost:8080/api/v2/monitor/health', timeout=5)); assert r['metadatabase']['status']=='healthy'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    restart: unless-stopped
+    depends_on:
+      airflow-api:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    group_add:
+      - "${DOCKER_GID:?Run python3 scripts/setup-local-env.py}"
+    volumes:
+      - airflow-state:/opt/airflow/state
+      - airflow-logs:/opt/airflow/logs
+      - ./orchestration/dags:/opt/airflow/dags:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["scheduler"]
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$$HOSTNAME"']
+      interval: 20s
+      timeout: 15s
+      retries: 5
+      start_period: 30s
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    restart: unless-stopped
+    depends_on:
+      airflow-api:
+        condition: service_healthy
+    command: ["dag-processor"]
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$$HOSTNAME"']
+      interval: 20s
+      timeout: 15s
+      retries: 5
+      start_period: 30s
+
+  spark-client:
+    image: ${SPARK_IMAGE:-rag-office-spark:4.1.1}
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    profiles: ["tools"]
+    mem_limit: 2g
+    cpus: 2.0
+
+networks:
+  default:
+    name: ${RAG_DOCKER_NETWORK:-rag-office_default}
 
 volumes:
   minio-data:
+  postgres-data:
+  airflow-state:
+  airflow-logs:

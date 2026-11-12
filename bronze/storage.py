@@ -144,7 +144,7 @@ class Storage:
                     return True
                 except ClientError as error:
                     code = error.response["Error"]["Code"]
-                    if code == "PreconditionFailed":
+                    if code == "PreconditionFailed": #Nếu file đã tồn tại
                         return False
                     if code == "ConditionalRequestConflict" and attempt < 2:
                         continue
@@ -152,5 +152,3 @@ class Storage:
         raise RuntimeError("Không upload được object MinIO")
 
 
-# Keep existing step-2 clients working after the Storage rename.
-BronzeStore = Storage

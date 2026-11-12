@@ -15,7 +15,7 @@ from huggingface_hub.errors import HfHubHTTPError
 import httpx
 
 from bronze.source import COMMIT_PATTERN, RUN_PATTERN, SourceConfig, _read_record
-from bronze.storage import BronzeStore
+from bronze.storage import Storage
 
 
 FILE_PATHS = {
@@ -32,7 +32,7 @@ def _utc_timestamp(value: object) -> None:
     datetime.fromisoformat(value)
 
 
-def _load_source(store: BronzeStore, run_id: str) -> tuple[dict, str]:
+def _load_source(store: Storage, run_id: str) -> tuple[dict, str]:
     raw = store.read_bytes(store.key(run_id, "source-lock.json"))
     source = json.loads(raw)
     if not isinstance(source, dict):
@@ -140,7 +140,7 @@ def _planned_files(source: dict, metadata: dict) -> list[dict]:
     return planned
 
 
-def _plan_content(source: dict, source_hash: str, metadata: dict, policy: dict, store: BronzeStore) -> dict:
+def _plan_content(source: dict, source_hash: str, metadata: dict, policy: dict, store: Storage) -> dict:
     files = _planned_files(source, metadata)
     for item in files:
         item["storage_path"] = store.key(source["run_id"], item["storage_path"])
@@ -168,7 +168,7 @@ def _plan_content(source: dict, source_hash: str, metadata: dict, policy: dict, 
 def plan_ingestion(
     *,
     run_id: str,
-    store: BronzeStore | None = None,
+    store: Storage | None = None,
     api: HfApi | None = None,
     max_concurrent_files: int = 1,
     max_attempts_per_file: int = 3,
@@ -182,7 +182,7 @@ def plan_ingestion(
     }
     if any(type(value) is not int or value <= 0 for value in policy.values()):
         raise ValueError("Giới hạn tải đồng thời và số attempt phải là số nguyên dương")
-    storage = store if store is not None else BronzeStore.from_env()
+    storage = store if store is not None else Storage.from_env()
     source, source_hash = _load_source(storage, run_id)
     plan_key = storage.key(run_id, "ingestion-plan.json")
     raw_plan = storage.read_optional(plan_key)

@@ -118,6 +118,7 @@ def _save_json(store: Storage, key: str, document: dict) -> dict:
     return saved
 
 
+#Nếu không tồn tại object trên minio thì trả về False còn nếu có lỗi thì raise CheckError, nếu không thì return True
 def _read_destination(store: Storage, item: dict, path: Path | None, measured: dict) -> bool:
     chunks = store.iter_bytes(item["storage_path"])
     try:
@@ -130,36 +131,33 @@ def _read_destination(store: Storage, item: dict, path: Path | None, measured: d
         chunks.close()
     return True
 
-
+# Hàm này chịu trách nhiệm xử lí một file trong kế hoạch
 def _receive_file(store, plan, plan_hash, raw_plan, item, client, temp_dir, sleep):
-    run_id = plan["run_id"]
-    name = item["config"]
-    scratch = Path(tempfile.mkdtemp(prefix=f"bronze-{run_id}-{name}-", dir=temp_dir))
-    local = scratch / "source.parquet"
-    destination = scratch / "destination.parquet"
+    run_id = plan["run_id"] #mã chạy
+    name = item["config"] #Tên file
+    scratch = Path(tempfile.mkdtemp(prefix=f"bronze-{run_id}-{name}-", dir=temp_dir)) #Thư mục tạm để xử lí file
+    local = scratch / "source.parquet" #Nơi tải file từ huggingface về
+    destination = scratch / "destination.parquet" #Đọc lại từ object trên minio để kiểm tra hash so với nguồn
     base = {
         "config": name, "split": item["split"],
         "source_path": item["source_path"], "storage_path": item["storage_path"],
         "expected_size_bytes": item["expected_size_bytes"],
         "expected_sha256": item["expected_sha256"],
         "checksum_algorithm": "sha256",
-    }
-    result = {**base, "verification_status": "FAILED"}
-    local_valid = False
-    attempt_refs = []
+    } #Thông tin chung của file
+    result = {**base, "verification_status": "FAILED"} #Kết quả sau khi xử lí file
+    local_valid = False #có file local đạt chưa
+    attempt_refs = [] #Danh sách uri dẫn tới json kết quả của các lần attempt
     max_attempts = plan["download_policy"]["max_attempts_per_file"]
     handled = (CheckError, httpx.HTTPError, BotoCoreError, ClientError, OSError)
 
-    # Reconcile a completed PUT even when every previous attempt slot was used.
-    # A successful old JSON is never a substitute for checking current bytes.
     try:
-        measured = {}
+        measured = {} #Chứa kết quả đo file thực tế
         if _read_destination(store, item, destination, measured):
             result.update(measured)
             result.update(parquet_footer(destination))
-            _assert_inputs(store, plan, raw_plan)
             result.update(verification_status="VERIFIED", reused=True)
-            shutil.rmtree(scratch)
+            shutil.rmtree(scratch) #xóa thư mục trên local
             return result
     except handled as error:
         code, retryable = _failure(error)
@@ -169,16 +167,14 @@ def _receive_file(store, plan, plan_hash, raw_plan, item, client, temp_dir, slee
     for attempt in range(1, max_attempts + 1):
         attempt_id = f"{name}-attempt-{attempt:03d}"
         root = f"evidence/attempts/{attempt_id}"
-        start_key = store.key(run_id, root + ".started.json")
-        key = store.key(run_id, root + ".json")
-        ref = store.uri(key)
+        start_key = store.key(run_id, root + ".started.json") #object key của json để đánh dấu lượt thử đã bắt đầu
+        key = store.key(run_id, root + ".json") #object key cho Json ghi kết quả lượt thử
+        ref = store.uri(key) #object key tới các file thử
         start = {
             "check_version": 1, "run_id": run_id, "plan_sha256": plan_hash,
             "config": name, "attempt": attempt, "attempt_id": attempt_id,
             "status": "STARTED", "started_at": _now(),
-        }
-        # Claim before network I/O. Crashed/in-progress slots still consume the
-        # persisted retry budget; no LIST or mutable counter is needed.
+        } #nội dung thông tin của file start
         if not store.create_json(start_key, start):
             existing = json.loads(store.read_bytes(start_key))
             if existing.get("plan_sha256") != plan_hash:
@@ -197,23 +193,22 @@ def _receive_file(store, plan, plan_hash, raw_plan, item, client, temp_dir, slee
         record = {
             **start, **base, "source_revision": plan["source_revision"],
             "repo_id": plan["repo_id"], "status": "FAILED", "stage": "VERIFYING_DESTINATION",
-        }
+        } #Thông tin cho một lần attempt
         try:
-            _assert_inputs(store, plan, raw_plan)
             measured = {}
             exists = _read_destination(store, item, None if local_valid else destination, measured)
             if exists:
                 record.update(measured)
                 record.update(parquet_footer(local if local_valid else destination))
-                record["reused"] = True
+                record["reused"] = True #retry cho phần đọc object từ minio nhưng bị lỗi
             else:
                 if not local_valid:
                     record["stage"] = "DOWNLOADING"
                     downloaded = {}
                     record["download"] = downloaded
-                    chunks = _http_chunks(plan, item, client)
+                    chunks = _http_chunks(plan, item, client) #tải file
                     try:
-                        receive_bytes(chunks, local, item, downloaded)
+                        receive_bytes(chunks, local, item, downloaded) #đưa file về local
                     finally:
                         chunks.close()
                     record["stage"] = "CHECKING_LOCAL_PARQUET"
@@ -226,7 +221,6 @@ def _receive_file(store, plan, plan_hash, raw_plan, item, client, temp_dir, slee
                         raise
                     local_valid = True
                 record["stage"] = "UPLOADING"
-                _assert_inputs(store, plan, raw_plan)
                 store.create_file(item["storage_path"], local)
                 record["stage"] = "VERIFYING_DESTINATION"
                 measured = {}
@@ -237,7 +231,6 @@ def _receive_file(store, plan, plan_hash, raw_plan, item, client, temp_dir, slee
                 # this destination; no second full local copy is necessary.
                 record.update(parquet_footer(local))
                 record["reused"] = False
-            _assert_inputs(store, plan, raw_plan)
             record.update(status="VERIFIED", verification_status="VERIFIED", retryable=False)
         except handled as error:
             code, retryable = _failure(error)
@@ -284,7 +277,6 @@ def download_ingestion(
             _receive_file, storage, plan, plan_hash, raw, item, http, temp_dir, sleep,
         ) for item in plan["files"]]
         files = [future.result() for future in futures]
-    _assert_inputs(storage, plan, raw)
     passed = all(item["verification_status"] == "VERIFIED" for item in files)
     summary = {
         "check_version": 1, "stage": "DOWNLOAD_VERIFICATION",
