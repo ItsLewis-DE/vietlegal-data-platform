@@ -26,7 +26,7 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA IF NOT EXISTS catalog AUTHORIZATION rag_silver;
 CREATE SCHEMA IF NOT EXISTS serving AUTHORIZATION rag_gold;
 CREATE SCHEMA IF NOT EXISTS ops AUTHORIZATION rag_silver;
-GRANT USAGE ON SCHEMA catalog TO rag_gold, rag_reader;
+GRANT USAGE ON SCHEMA catalog TO rag_gold, rag_reader;  
 GRANT SELECT ON ALL TABLES IN SCHEMA catalog TO rag_gold, rag_reader;
 ALTER DEFAULT PRIVILEGES FOR ROLE rag_silver IN SCHEMA catalog GRANT SELECT ON TABLES TO rag_gold, rag_reader;
 GRANT USAGE ON SCHEMA serving TO rag_reader;

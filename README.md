@@ -3,8 +3,8 @@
 Hiện đã triển khai **Bronze bước 1: chốt nguồn và commit**, **bước 2: lập kế
 hoạch tệp** và **bước 4: tải qua file tạm local, upload và xác minh object MinIO**
 theo [thiết kế Bronze](docs/bronze-ingestion-flow.md). Đã tạo `file-checks.json`
-khi đủ ba file đạt; consumer Silver, lịch sử build và kiểm tra nghiệp vụ/schema
-trong Silver chưa triển khai.
+khi đủ ba file đạt. P1-04 đã có SQL thuần và module ghi lịch sử build/execution
+Silver; consumer đầu vào và kiểm tra nghiệp vụ/schema trong Silver chưa triển khai.
 
 Hướng phát triển toàn dự án và lộ trình Bronze → Silver → Gold → RAG kết hợp
 agent self-healing được trình bày trong [master plan](docs/master-plan.md).
@@ -13,8 +13,9 @@ trong [backlog triển khai](docs/implementation-roadmap.md).
 Plan dùng **Airflow** điều phối một DAG `max_active_runs=1`, `catchup=False`,
 **Spark/PySpark** xử lý batch; Silver nhận file checks và dùng lịch sử build
 để tránh xử lý trùng snapshot/phiên bản/phạm vi. Nền runtime P1-01/P1-02 có
-Airflow + DockerOperator và image Spark riêng; lịch sử build/nghiệp vụ Silver
-chưa triển khai. Cách chạy nằm trong [hướng dẫn runtime local](docs/local-runtime.md).
+Airflow + DockerOperator và image Spark riêng. Cách chạy nằm trong
+[hướng dẫn runtime local](docs/local-runtime.md); cách tạo bảng catalog và dùng
+module P1-04 ở [lịch sử build Silver](docs/silver-build-history.md).
 
 ## Cài đặt
 

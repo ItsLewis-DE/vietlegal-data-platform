@@ -21,5 +21,8 @@ bronze-source = "bronze.source:main"
 bronze-plan = "bronze.plan:main"
 bronze-download = "bronze.download:main"
 
+[project.optional-dependencies]
+catalog = ["psycopg2-binary==2.9.11"]
+
 [tool.setuptools.packages.find]
-include = ["bronze*"]
+include = ["bronze*", "silver*"]
