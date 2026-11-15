@@ -31,7 +31,7 @@ def transaction(connect):
     """Own one connection, commit/rollback the operation, and always close it."""
     connection = connect()
     try:
-        with connection:
+        with connection: #tự động rollback khi gặp lỗi
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 yield cursor
     finally:

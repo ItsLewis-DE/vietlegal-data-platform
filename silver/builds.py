@@ -1,25 +1,35 @@
-"""Transactional build/execution history, without identity, reuse or transforms.
+"""Transactional build/execution history with build, retry and verified reuse.
 
 Callers supply identities and verified input references (P1-05/P1-06). The
-execution_key must be stable when redelivering the same request and different
+execution_id must be supplied by the caller, stable on redelivery and different
 for a genuine retry. A RUNNING execution is never automatically taken over:
 the orchestrator must establish that the old worker stopped before failing it.
 """
 
 from dataclasses import asdict, dataclass
 import re
-from typing import Callable
-from uuid import uuid4
+from typing import Callable, Mapping
+from uuid import UUID
 
 from silver.db import transaction
 
 
 class BuildConflict(ValueError):
-    """Identity, provenance, request key or terminal result conflicts."""
+    """Identity, provenance, execution ID or terminal result conflicts."""
 
 
 class InvalidTransition(ValueError):
     """The requested state change is not allowed."""
+
+
+class ReuseUnavailable(InvalidTransition):
+    """Structured failure for the caller to record as an incident/evidence."""
+
+    def __init__(self, build: Mapping[str, object], error_code: str):
+        self.error_code = error_code
+        self.silver_build_id = build['silver_build_id']
+        self.manifest_ref = build['silver_manifest_ref']
+        super().__init__(f'{error_code}: cannot reuse Silver build {self.silver_build_id}')
 
 
 @dataclass(frozen=True)
@@ -27,13 +37,12 @@ class BuildSpec:
     silver_build_id: str
     snapshot_id: str
     transform_spec_hash: str
-    selection_hash: str
     input_fingerprint: str
 
 
 @dataclass(frozen=True)
 class ExecutionInput:
-    execution_key: str
+    execution_id: str
     bronze_run_id: str
     file_checks_ref: str
     file_checks_sha256: str
@@ -52,6 +61,7 @@ _PROVENANCE = (
 )
 
 
+#Kiểm tra giá trị đầu vào trước khi đưa vào postgres
 def _validate(values: dict, optional=()) -> None:
     for key, value in values.items():
         if key in optional and value is None:
@@ -62,16 +72,28 @@ def _validate(values: dict, optional=()) -> None:
             raise ValueError(f'{key} must be a lowercase SHA-256 hex digest')
 
 
-def _require_same(row, values):
-    if any(row[key] != value for key, value in values.items()):
+def _require_same(row: Mapping[str, object], values: Mapping[str, object]) -> None:
+    # psycopg2 may return UUID objects while requests carry canonical strings.
+    if any((str(row[key]) if key == 'execution_id' else row[key]) != value
+           for key, value in values.items()):
         raise BuildConflict('Existing identity, provenance or request differs')
+
+
+def _canonical_execution_id(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError('execution_id must be a UUID string')
+    try:
+        return str(UUID(value))
+    except ValueError as error:
+        raise ValueError('execution_id must be a UUID string') from error
 
 
 class BuildCatalog:
     """Small interface over the two P1-04 tables.
 
     Each method owns a connection/transaction from the injected factory.
-    Methods return row dictionaries with PostgreSQL timestamptz values.
+    start() returns a decision and execution row; other methods return rows.
+    Row timestamps are PostgreSQL timestamptz values.
     This is a history module, not a scheduler or distributed job lease.
     """
 
@@ -88,25 +110,27 @@ class BuildCatalog:
             cursor.execute('SELECT * FROM catalog.transform_runs WHERE execution_id = %s', (execution_id,))
             return cursor.fetchone()
 
-    def start(self, spec: BuildSpec, execution: ExecutionInput) -> dict:
-        """Start a new build or retry a FAILED build with unchanged provenance.
-
-        A repeated execution_key with identical arguments returns its original
-        execution, even after it finished. SUCCEEDED builds require the future
-        reuse path; RUNNING builds reject a second active execution.
-        """
+    def start(
+        self, spec: BuildSpec, execution: ExecutionInput, *,
+        verify_manifest: Callable[[dict, str, str], bool] | None = None,
+        max_attempts: int = 3,
+    ) -> dict:
+        if type(max_attempts) is not int or max_attempts < 1:
+            raise ValueError('max_attempts must be a positive integer')
         identity, request = asdict(spec), asdict(execution)
         _validate(identity)
         _validate(request, optional=('airflow_dag_run_id', 'output_prefix'))
+        request['execution_id'] = _canonical_execution_id(execution.execution_id)
         values = {**identity, **request}
+        execution_id = request['execution_id']
         with transaction(self._connect) as cursor:
             cursor.execute('''
                 INSERT INTO catalog.silver_builds (
-                    silver_build_id, snapshot_id, transform_spec_hash, selection_hash,
+                    silver_build_id, snapshot_id, transform_spec_hash,
                     input_fingerprint, bronze_run_id, file_checks_ref, file_checks_sha256,
                     plan_ref, plan_sha256, source_lock_sha256, status
                 ) VALUES (
-                    %(silver_build_id)s, %(snapshot_id)s, %(transform_spec_hash)s, %(selection_hash)s,
+                    %(silver_build_id)s, %(snapshot_id)s, %(transform_spec_hash)s,
                     %(input_fingerprint)s, %(bronze_run_id)s, %(file_checks_ref)s, %(file_checks_sha256)s,
                     %(plan_ref)s, %(plan_sha256)s, %(source_lock_sha256)s, 'RUNNING'
                 ) ON CONFLICT DO NOTHING
@@ -114,40 +138,83 @@ class BuildCatalog:
             cursor.execute('SELECT * FROM catalog.silver_builds WHERE silver_build_id = %s FOR UPDATE', (spec.silver_build_id,))
             build = cursor.fetchone()
             if build is None:
-                raise BuildConflict('The snapshot/spec/selection already belongs to another build ID')
-            _require_same(build, {**identity, **{key: request[key] for key in _PROVENANCE}})
-            cursor.execute('SELECT * FROM catalog.transform_runs WHERE execution_key = %s', (execution.execution_key,))
+                raise BuildConflict('The snapshot/spec already belongs to another build ID')
+            _require_same(build, identity) #Kiểm tra có giống silver_build_id hiện tại hay k
+            cursor.execute('SELECT * FROM catalog.transform_runs WHERE execution_id = %s', (execution_id,))
             previous = cursor.fetchone()
-            if previous is not None:
+            if previous is not None: #Cái này giúp kiểm tra khi đã ghi thành công xuống postgres nhưng airflow k nhận được kết quả
                 _require_same(previous, {'silver_build_id': spec.silver_build_id, **request})
-                return previous
-            if build['status'] == 'SUCCEEDED':
-                raise InvalidTransition('A successful build cannot be restarted; reuse belongs to P1-07')
-            if build['status'] == 'RUNNING' and build['current_execution_id'] is not None:
-                raise InvalidTransition('Build already has a running execution; no automatic takeover')
-            execution_id = str(uuid4())
+                if previous['status'] in {'SUCCEEDED', 'REUSED'}:
+                    self._verify_reuse(build, verify_manifest)
+                return {'decision': 'EXISTING', 'execution': previous}
+
+            reused = build['status'] == 'SUCCEEDED'
+            if reused:
+                self._verify_reuse(build, verify_manifest)
+                decision = 'REUSE'
+            else:
+                if build['status'] == 'RUNNING' and build['current_execution_id'] is not None:
+                    raise InvalidTransition('Build already has a running execution; no automatic takeover')
+                if build['status'] not in {'RUNNING', 'FAILED'}:
+                    raise InvalidTransition('Build cannot start from its current status')
+                cursor.execute('''
+                    SELECT count(*) AS attempts FROM catalog.transform_runs
+                    WHERE silver_build_id = %s
+                ''', (spec.silver_build_id,))
+                if cursor.fetchone()['attempts'] >= max_attempts:
+                    raise InvalidTransition('Transform attempt budget exhausted')
+                decision = 'RETRY' if build['status'] == 'FAILED' else 'BUILD'
+
+            values.update(
+                status='REUSED' if reused else 'RUNNING',
+                silver_manifest_ref=build['silver_manifest_ref'] if reused else None,
+                silver_manifest_sha256=build['silver_manifest_sha256'] if reused else None,
+                quality_report_ref=build['quality_report_ref'] if reused else None,
+            )
             cursor.execute('''
                 INSERT INTO catalog.transform_runs (
-                    execution_id, silver_build_id, execution_key, bronze_run_id,
+                    execution_id, silver_build_id, bronze_run_id,
                     file_checks_ref, file_checks_sha256, plan_ref, plan_sha256,
                     source_lock_sha256, verification_report_ref, verification_report_sha256,
-                    airflow_dag_run_id, output_prefix, status
+                    airflow_dag_run_id, output_prefix, status, finished_at,
+                    silver_manifest_ref, silver_manifest_sha256, quality_report_ref
                 ) VALUES (
-                    %(execution_id)s, %(silver_build_id)s, %(execution_key)s, %(bronze_run_id)s,
+                    %(execution_id)s, %(silver_build_id)s, %(bronze_run_id)s,
                     %(file_checks_ref)s, %(file_checks_sha256)s, %(plan_ref)s, %(plan_sha256)s,
                     %(source_lock_sha256)s, %(verification_report_ref)s, %(verification_report_sha256)s,
-                    %(airflow_dag_run_id)s, %(output_prefix)s, 'RUNNING'
-                ) ON CONFLICT (execution_key) DO NOTHING RETURNING *
-            ''', {**values, 'execution_id': execution_id})
+                    %(airflow_dag_run_id)s, %(output_prefix)s, %(status)s,
+                    CASE WHEN %(status)s = 'REUSED' THEN CURRENT_TIMESTAMP ELSE NULL END,
+                    %(silver_manifest_ref)s, %(silver_manifest_sha256)s, %(quality_report_ref)s
+                ) ON CONFLICT (execution_id) DO NOTHING RETURNING *
+            ''', values)
             result = cursor.fetchone()
             if result is None:
-                raise BuildConflict('Execution key was claimed by a different request')
-            cursor.execute('''
-                UPDATE catalog.silver_builds SET current_execution_id = %s, status = 'RUNNING',
-                    finished_at = NULL, error_code = NULL, error_ref = NULL,
-                    updated_at = CURRENT_TIMESTAMP WHERE silver_build_id = %s
-            ''', (execution_id, spec.silver_build_id))
-            return result
+                # The build lock serializes requests for this build. A UUID
+                # collision here belongs to another build: roll back our writes.
+                raise BuildConflict('Execution ID was claimed by a different build')
+            if not reused:
+                cursor.execute('''
+                    UPDATE catalog.silver_builds SET current_execution_id = %s, status = 'RUNNING',
+                        finished_at = NULL, error_code = NULL, error_ref = NULL,
+                        updated_at = CURRENT_TIMESTAMP WHERE silver_build_id = %s
+                ''', (execution_id, spec.silver_build_id))
+            return {'decision': decision, 'execution': result}
+
+    @staticmethod
+    def _verify_reuse(build: Mapping[str, object], verify_manifest: Callable | None) -> None:
+        if not callable(verify_manifest):
+            raise ReuseUnavailable(build, 'MANIFEST_VERIFIER_REQUIRED')
+        if not build['silver_manifest_ref'] or not build['silver_manifest_sha256']:
+            raise ReuseUnavailable(build, 'SILVER_MANIFEST_MISSING')
+        try:
+            valid = verify_manifest(
+                dict(build), build['silver_manifest_ref'], build['silver_manifest_sha256'],
+            )
+        except Exception:
+            # Do not expose a backend exception containing credentials or URLs.
+            raise ReuseUnavailable(build, 'SILVER_VERIFICATION_ERROR') from None
+        if valid is not True:
+            raise ReuseUnavailable(build, 'SILVER_OUTPUT_INVALID')
 
     @staticmethod
     def _lock_execution(cursor, execution_id):
