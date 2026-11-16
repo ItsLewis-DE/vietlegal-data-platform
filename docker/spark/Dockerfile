@@ -17,6 +17,12 @@ RUN python /opt/spark/runtime/install_jars.py \
     && chown spark:spark /opt/spark/work
 COPY orchestration/spark/spark-defaults.conf /opt/spark/conf/spark-defaults.conf
 COPY orchestration/jobs /opt/spark/jobs
+COPY pyproject.toml /opt/rag-office/app/pyproject.toml
+COPY bronze /opt/rag-office/app/bronze
+COPY silver /opt/rag-office/app/silver
+COPY orchestration /opt/rag-office/app/orchestration
+RUN pip install --no-deps --no-build-isolation /opt/rag-office/app
+ENV RAG_APP_ROOT=/opt/rag-office/app
 USER spark
 WORKDIR /opt/spark/work
 ENTRYPOINT ["spark-submit"]

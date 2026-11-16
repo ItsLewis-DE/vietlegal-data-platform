@@ -41,6 +41,12 @@ x-airflow-common: &airflow-common
     AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
     SPARK_IMAGE: ${SPARK_IMAGE:-rag-office-spark:4.1.1}
     RAG_DOCKER_NETWORK: ${RAG_DOCKER_NETWORK:-rag-office_default}
+    MINIO_ENDPOINT: http://minio:9000
+    MINIO_BUCKET: ${MINIO_BUCKET:-bronze}
+    MINIO_SILVER_BUCKET: ${MINIO_SILVER_BUCKET:-silver}
+    MINIO_OPS_BUCKET: ${MINIO_OPS_BUCKET:-ops}
+    MINIO_RUNS_PREFIX: ${MINIO_RUNS_PREFIX:-runs}
+    MINIO_REGION: ${MINIO_REGION:-us-east-1}
   volumes:
     - airflow-state:/opt/airflow/state
     - airflow-logs:/opt/airflow/logs
@@ -83,6 +89,8 @@ services:
       MINIO_SILVER_PASSWORD: ${MINIO_SILVER_PASSWORD:?Run python3 scripts/setup-local-env.py}
       MINIO_GOLD_USER: ${MINIO_GOLD_USER:-rag-gold}
       MINIO_GOLD_PASSWORD: ${MINIO_GOLD_PASSWORD:?Run python3 scripts/setup-local-env.py}
+      MINIO_BRONZE_USER: ${MINIO_BRONZE_USER:-rag-bronze}
+      MINIO_BRONZE_PASSWORD: ${MINIO_BRONZE_PASSWORD:?Set MINIO_BRONZE_PASSWORD in .env}
     entrypoint: ["/bin/sh", "/bootstrap.sh"]
     volumes:
       - ./docker/minio/bootstrap.sh:/bootstrap.sh:ro
@@ -158,6 +166,15 @@ services:
         condition: service_completed_successfully
     group_add:
       - "${DOCKER_GID:?Run python3 scripts/setup-local-env.py}"
+    environment:
+      <<: *airflow-environment
+      CATALOG_DB_HOST: postgres
+      CATALOG_DB_PORT: "5432"
+      SILVER_DB_PASSWORD: ${SILVER_DB_PASSWORD:?Set SILVER_DB_PASSWORD in .env}
+      MINIO_BRONZE_ACCESS_KEY: ${MINIO_BRONZE_USER:-rag-bronze}
+      MINIO_BRONZE_SECRET_KEY: ${MINIO_BRONZE_PASSWORD:?Set MINIO_BRONZE_PASSWORD in .env}
+      MINIO_SILVER_ACCESS_KEY: ${MINIO_SILVER_USER:-rag-silver}
+      MINIO_SILVER_SECRET_KEY: ${MINIO_SILVER_PASSWORD:?Set MINIO_SILVER_PASSWORD in .env}
     volumes:
       - airflow-state:/opt/airflow/state
       - airflow-logs:/opt/airflow/logs

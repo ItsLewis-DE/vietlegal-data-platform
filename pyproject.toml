@@ -25,4 +25,4 @@ bronze-download = "bronze.download:main"
 catalog = ["psycopg2-binary==2.9.11"]
 
 [tool.setuptools.packages.find]
-include = ["bronze*", "silver*"]
+include = ["bronze*", "silver*", "orchestration*"]
