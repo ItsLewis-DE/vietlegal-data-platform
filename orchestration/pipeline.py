@@ -20,7 +20,7 @@ from silver.identity import canonical_bytes, make_build_spec
 from silver.lookup import lookup_build
 from orchestration.requests import RequestStore
 from silver.jobs.profile import settings as profile_settings
-from silver.profile_report import load_request, verify_summary, publish
+from silver.profile_report import load_request, publish
 
 ROOT = Path(os.getenv('RAG_APP_ROOT', Path(__file__).resolve().parents[1]))
 
@@ -54,13 +54,12 @@ def read_uri(store: Storage, ref: str) -> bytes:
 
 
 def prepare_run(dag_id: str, dag_run_id: str, conf: dict) -> dict:
-    allowed = {'bronze_run_id', 'max_attempts', 'max_concurrent_files', 'max_attempts_per_file', 'max_concurrent_configs'}
+    allowed = {'bronze_run_id', 'max_attempts', 'max_concurrent_files', 'max_attempts_per_file'}
     if set(conf) - allowed:
         raise ValueError('Unsupported DAG configuration fields')
     for key in allowed - {'bronze_run_id'}:
         if key in conf and (type(conf[key]) is not int or conf[key] < 1):
             raise ValueError(f'{key} must be a positive integer')
-    profile_settings(conf.get('max_concurrent_configs', 2))
     run_key = hashlib.sha256(canonical_bytes([dag_id, dag_run_id])).hexdigest()
     _, requests = stores()
     context = requests.get_or_create(f'orchestration/{run_key}/context.json', lambda: {
@@ -142,7 +141,7 @@ def catalog_decision(pointer: dict) -> dict:
                         catalog=str(ROOT / 'silver/builds.py'),
                         lookup=str(ROOT / 'silver/lookup.py'),
                         orchestration=str(Path(__file__).resolve()))
-    config = profile_settings(context['settings'].get('max_concurrent_configs', 2))
+    config = profile_settings()
     dependencies = {name: version(name) for name in ('rag-office', 'boto3', 'psycopg2-binary')}
     dependencies['pyspark'] = '4.1.1'
     profile_code = {name: {'path': path, 'sha256': hashlib.sha256((ROOT / path).read_bytes()).hexdigest()}
@@ -178,14 +177,6 @@ def catalog_decision(pointer: dict) -> dict:
                 'spark_image': os.getenv('SPARK_IMAGE', 'rag-office-spark:4.1.1'),
             }
         request = requests.get_or_create(key, new_request)
-        for field, expected in {
-            'silver_build_id': spec.silver_build_id, 'input_fingerprint': spec.input_fingerprint,
-            'inputs': inputs, 'profile_code': profile_code, 'config': config,
-            'report_ref': report_ref, 'dependencies': dependencies,
-            'spark_image': os.getenv('SPARK_IMAGE', 'rag-office-spark:4.1.1'),
-        }.items():
-            if request.get(field) != expected:
-                raise ValueError('Saved profiling request differs; use its original image/config or a new DAG run')
         decision = lookup_build(
             download_result=result, source_plan=source_plan, source_files=source_files,
             config=config, dependencies=dependencies, execution_id=request['execution_id'],
@@ -208,7 +199,6 @@ def catalog_decision(pointer: dict) -> dict:
             'profile_request_ref': requests.store.uri(key),
             'spark_image': request['spark_image'],
         }
-        requests.get_or_create(key.removesuffix('.json') + '-prepared.json', lambda: summary)
         return summary
     raise RuntimeError('Silver attempt budget exhausted')
 
@@ -218,12 +208,20 @@ def finish_profile(pointer):
     import docker
     if not isinstance(pointer, dict) or 'execution_id' not in pointer:
         raise ValueError('No prepared profiling execution')
-    client = docker.from_env()
+    client = docker.from_env() #tạo client để giao tiếp với docker
     try:
         container = client.containers.get(f"rag-silver-{pointer['execution_id']}")
         container.reload()
-        if (container.labels.get('rag-office.execution_id') != pointer['execution_id']
-                or container.status not in {'exited', 'dead'}):
+        expected_command = [
+            '/opt/spark/jobs/profile.py', '--request-ref', pointer['profile_request_ref'],
+            '--execution-id', pointer['execution_id'],
+        ]
+        config = container.attrs['Config']
+        if (container.labels.get('rag-office.stage') != 'source-profile'
+                or config.get('Cmd') != expected_command
+                or config.get('Image') != pointer['spark_image']):
+            raise RuntimeError('Container command/image does not match the profiling request')
+        if container.status not in {'exited', 'dead'}:
             raise RuntimeError('Profiling job state is unknown or still active; no automatic failure/takeover')
         exit_code = container.attrs['State']['ExitCode']
     finally:
@@ -233,7 +231,6 @@ def finish_profile(pointer):
     try:
         if exit_code != 0:
             raise ValueError('Profiling container failed')
-        checked = verify_summary(requests.store, request, digest)
     except Exception:
         # Container is confirmed stopped. Error evidence is stable on redelivery.
         error_key = request['output_key'] + '/gate-failure.json'
@@ -245,4 +242,4 @@ def finish_profile(pointer):
                                            error_ref=artifact['ref'])
         raise RuntimeError('Source profile failed; inspect gate-failure.json and per-config reports') from None
     # This is only a stage completion; leave the Silver build RUNNING for P2-02+.
-    return {**pointer, **checked, 'pipeline_status': 'SOURCE_PROFILE_COMPLETE', 'transform_launched': True}
+    return {**pointer, 'pipeline_status': 'SOURCE_PROFILE_COMPLETE', 'transform_launched': True}

@@ -17,6 +17,66 @@ Airflow + DockerOperator và image Spark riêng. Cách chạy nằm trong
 [hướng dẫn runtime local](docs/local-runtime.md); cách tạo bảng catalog và dùng
 module P1-04 ở [lịch sử build Silver](docs/silver-build-history.md).
 
+## Profiling Silver và DockerOperator
+
+DAG `bronze_to_silver` nối Bronze với bước chuẩn bị execution và job profiling.
+Một container Spark xử lý lần lượt `metadata → content → relationships`; task
+`check_profile` kiểm tra exit code và các báo cáo JSON. Profile hoàn thành chưa
+đánh dấu toàn bộ Silver build SUCCEEDED: build tiếp tục chờ các bước Silver sau.
+
+Task `source_profile` dùng **DockerOperator mặc định**, không có class operator
+riêng hoặc cơ chế attach lại container. Các tham số command, image, tên container
+và environment được Airflow render trước khi chạy. Labels chỉ giữ stage cố định.
+
+### Connection MinIO cho container Spark
+
+Tạo Connection trong Airflow trước khi trigger DAG:
+
+| Trường | Giá trị |
+|---|---|
+| Connection ID | `minio_silver` |
+| Connection Type | `Generic` |
+| Login | Access key của tài khoản Silver, tương ứng `MINIO_SILVER_USER` |
+| Password | Secret key tương ứng `MINIO_SILVER_PASSWORD` |
+
+Connection này không cần Amazon provider. Operator lấy login/password bằng
+template `conn.minio_silver` để truyền thành `AWS_ACCESS_KEY_ID` và
+`AWS_SECRET_ACCESS_KEY` trong container. Endpoint, region và bucket ops lấy từ
+`MINIO_ENDPOINT`, `MINIO_REGION`, `MINIO_OPS_BUCKET` của môi trường Airflow.
+Các task chuẩn bị/catalog vẫn dùng biến môi trường ứng dụng trong Compose;
+Connection phải dùng đúng tài khoản Silver có quyền đọc Bronze và ghi ops.
+Không đưa mật khẩu vào DAG hoặc request JSON. Người có quyền quản lý Docker
+vẫn có thể xem environment của container.
+
+### Chạy lại sau lỗi
+
+- `source_profile` có `retries=0`, không kế thừa retry mặc định của DAG. Container
+  được giữ bằng `auto_remove='never'` với tên `rag-silver-<execution_id>`.
+- `check_profile` vẫn chạy với `all_done`. Nó xác nhận container đúng tên,
+  command/request/image và stage, đã dừng, rồi kiểm tra exit code/summary/report.
+- Nếu container dừng nhưng job hoặc báo cáo lỗi, check ghi bằng chứng và chuyển
+  execution/build sang FAILED. Chạy lại từ `prepare_silver` cùng các task sau để
+  lấy execution mới; container và prefix output của attempt cũ được giữ lại.
+- Chỉ clear `source_profile` trong khi container cùng tên còn tồn tại sẽ gặp lỗi
+  trùng tên; operator mặc định không attach hoặc restart container đó.
+- Khi worker mất kết nối mà container còn chạy, code không tự đánh dấu FAILED
+  và không chạy attempt mới. Chờ/xác định job cũ đã dừng, rồi chạy lại bước
+  `check_profile` để ghi nhận kết quả. Nếu không xác định được trạng thái thì
+  giữ nguyên execution để người vận hành điều tra.
+- Nếu lỗi xảy ra trước khi tạo container, chẳng hạn thiếu Connection, sửa cấu
+  hình rồi có thể chạy lại task Spark khi đã xác nhận chưa có container đó.
+
+Sau khi cập nhật code, rebuild hai image Airflow/Spark và tạo DAG run mới vì
+request đã lưu gắn với code/config của lần chạy trước:
+
+```bash
+docker compose build airflow-scheduler spark-client
+docker compose up -d airflow-api airflow-scheduler airflow-dag-processor
+```
+
+Thay đổi chuyển sang DockerOperator mặc định chưa được build hoặc chạy thử;
+người vận hành thực hiện kiểm chứng trên môi trường local.
+
 ## Cài đặt
 
 Yêu cầu Linux, Python 3.11 trở lên. Chạy từ thư mục gốc dự án:

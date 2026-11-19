@@ -7,7 +7,7 @@ with DAG(
     schedule=None, catchup=False, max_active_runs=1,
     default_args={'retries': 2, 'retry_delay': timedelta(seconds=30)},
     tags=['bronze', 'silver', 'source-profile'],
-    doc_md='Bronze → parallel source profiling. Profile completion does not publish a Silver corpus.',
+    doc_md='Bronze → sequential config profiling in one Spark container. Profile completion does not publish a Silver corpus.',
 ) as dag:
     @task
     def prepare():
@@ -48,6 +48,7 @@ with DAG(
         request_ref="{{ ti.xcom_pull(task_ids='prepare_silver')['profile_request_ref'] }}",
         execution_id="{{ ti.xcom_pull(task_ids='prepare_silver')['execution_id'] }}",
         image="{{ ti.xcom_pull(task_ids='prepare_silver')['spark_image'] }}",
-    )
+        minio_conn_id='minio_silver',
+    ) #Chạy dockeroperator job
     checked = check_profile(prepared)
     prepared >> profile >> checked
