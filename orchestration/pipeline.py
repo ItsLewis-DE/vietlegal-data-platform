@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import boto3
 from botocore.config import Config
@@ -14,7 +14,7 @@ from bronze.download import download_ingestion
 from bronze.plan import plan_ingestion
 from bronze.source import RUN_PATTERN, load_config, pin_source
 from bronze.storage import Storage
-from silver.builds import BuildCatalog
+from silver.builds import BuildCatalog, InvalidTransition
 from silver.db import connect_catalog
 from silver.identity import canonical_bytes, make_build_spec
 from silver.lookup import lookup_build
@@ -123,6 +123,116 @@ def download(pointer: dict) -> dict:
         receive,
     )
     return {**pointer, **saved}
+
+
+def prepare_build(pointer: dict) -> dict:
+    """Persist one build execution request before calling the catalog.
+
+    Redelivery reads the same UUID after a lost MinIO or PostgreSQL response.
+    Stage attempts are allocated by the profile task in the next phase.
+    The existing DAG continues to use catalog_decision during the transition.
+    """
+    bronze, requests, context = context_for(pointer)
+    frozen = requests.read(context['request_root'] + '/bronze-result.json')
+    if frozen is None:
+        raise ValueError('Verified Bronze result is missing')
+    plan_raw = read_uri(bronze, frozen['plan_ref'])
+    report_raw = read_uri(bronze, frozen['report_ref'])
+    source_plan = json.loads(plan_raw)
+    result = {**json.loads(report_raw), 'report_ref': frozen['report_ref']}
+    plan_sha256 = hashlib.sha256(plan_raw).hexdigest()
+    if (result.get('run_id') != context['bronze_run_id']
+            or result.get('plan_ref') != frozen['plan_ref']
+            or result.get('plan_sha256') != plan_sha256):
+        raise ValueError('Bronze report does not match the selected run and plan')
+    source_lock_key = bronze.key(context['bronze_run_id'], 'source-lock.json')
+    source_lock_sha256 = hashlib.sha256(bronze.read_bytes(source_lock_key)).hexdigest()
+    if result.get('source_lock_sha256') != source_lock_sha256:
+        raise ValueError('Bronze report does not match the stored source lock')
+    checks_key = bronze.key(context['bronze_run_id'], 'evidence/file-checks.json')
+    checks_sha256 = hashlib.sha256(bronze.read_bytes(checks_key)).hexdigest()
+
+    code_paths = {
+        'profile': 'silver/jobs/profile.py',
+        'report_io': 'silver/profile_report.py',
+        'entrypoint': 'orchestration/jobs/profile.py',
+        'identity': 'silver/identity.py',
+        'catalog': 'silver/builds.py',
+        'stage_catalog': 'silver/stage_attempts.py',
+        'lookup': 'silver/lookup.py',
+        'orchestration': 'orchestration/pipeline.py',
+    }
+    source_files = {name: ROOT / path for name, path in code_paths.items()}
+    code = {name: {'path': code_paths[name], 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+            for name, path in source_files.items()}
+    config = profile_settings()
+    dependencies = {name: version(name) for name in ('rag-office', 'boto3', 'psycopg2-binary')}
+    dependencies['pyspark'] = '4.1.1'
+    spec = make_build_spec(download_result=result, source_plan=source_plan,
+                           source_files=source_files, config=config, dependencies=dependencies)
+    bucket = source_plan['storage']['bucket']
+    measured = {(item['config'], item['split'], item['source_path']): item for item in result['files']}
+    inputs = {name: [] for name in config['key_columns']}
+    for item in source_plan['files']:
+        measurement = measured[(item['config'], item['split'], item['source_path'])]
+        inputs[item['config']].append({
+            'ref': f"s3://{bucket}/{item['storage_path']}", 'config': item['config'],
+            'split': item['split'], 'source_path': item['source_path'],
+            'sha256': measurement['actual_sha256'], 'size_bytes': measurement['actual_size_bytes'],
+            'source_reported_schema': item['source_reported_schema'],
+            'source_reported_num_rows': item.get('source_reported_num_rows'),
+        })
+    max_attempts = context['settings'].get('max_attempts', 3)
+    expected = {
+        'record_version': 1, 'kind': 'SILVER_BUILD', **asdict(spec),
+        'bronze_run_id': context['bronze_run_id'], 'bronze_bucket': bucket,
+        'airflow_dag_run_id': context['airflow_dag_run_id'],
+        'plan_ref': frozen['plan_ref'], 'plan_sha256': plan_sha256,
+        'report_ref': frozen['report_ref'], 'report_sha256': hashlib.sha256(report_raw).hexdigest(),
+        'source_lock_ref': bronze.uri(source_lock_key), 'source_lock_sha256': source_lock_sha256,
+        'file_checks_ref': bronze.uri(checks_key), 'file_checks_sha256': checks_sha256,
+        'inputs': inputs, 'code': code, 'config': config, 'dependencies': dependencies,
+        'spark_version': '4.1.1', 'spark_image': os.getenv('SPARK_IMAGE', 'rag-office-spark:4.1.1'),
+        'max_build_attempts': max_attempts,
+        'output_root': f"s3://{os.getenv('MINIO_SILVER_BUCKET', 'silver')}/builds/{spec.silver_build_id}/executions",
+    }
+
+    def new_request():
+        execution_id = str(uuid4())
+        return {**expected, 'execution_id': execution_id,
+                'output_prefix': f"{expected['output_root']}/{execution_id}/"}
+
+    key = context['request_root'] + '/silver/build-request.json'
+    request = requests.get_or_create(key, new_request)
+    if any(request.get(field) != value for field, value in expected.items()):
+        raise ValueError('Code/config/input changed for a persisted build request; use a new DAG run')
+    execution_id = str(UUID(request['execution_id']))
+    if (execution_id != request['execution_id']
+            or request.get('output_prefix') != f"{expected['output_root']}/{execution_id}/"):
+        raise ValueError('Build request execution ID or output prefix is invalid')
+    saved_raw = requests.store.read_bytes(key)
+    if json.loads(saved_raw) != request:
+        raise ValueError('Persisted build request changed while preparing the execution')
+
+    decision = lookup_build(
+        download_result=result, source_plan=source_plan, source_files=source_files,
+        config=config, dependencies=dependencies, execution_id=execution_id,
+        catalog=BuildCatalog(connect_catalog), read_bytes=lambda ref: read_uri(bronze, ref),
+        airflow_dag_run_id=request['airflow_dag_run_id'], output_prefix=request['output_prefix'],
+        max_attempts=max_attempts, verify_manifest=None,
+    ) #Cập nhật thông tin vào postgres
+    execution = decision['execution']
+    if execution['status'] != 'RUNNING':
+        raise InvalidTransition('Build execution has finished; preparation cannot restart it')
+    return {
+        'request_root': context['request_root'], 'bronze_run_id': context['bronze_run_id'],
+        'airflow_dag_run_id': context['airflow_dag_run_id'],
+        'silver_build_id': spec.silver_build_id, 'execution_id': execution_id,
+        'build_request_ref': requests.store.uri(key),
+        'build_request_sha256': hashlib.sha256(saved_raw).hexdigest(),
+        'decision': decision['decision'], 'execution_status': execution['status'],
+        'pipeline_status': 'BUILD_PREPARED',
+    }
 
 
 def catalog_decision(pointer: dict) -> dict:

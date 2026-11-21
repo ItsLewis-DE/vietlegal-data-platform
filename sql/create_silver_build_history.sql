@@ -77,6 +77,38 @@ CREATE TABLE catalog.transform_runs (
     )
 );
 
+CREATE TABLE catalog.stage_attempts (
+    stage_attempt_id UUID PRIMARY KEY,
+    execution_id UUID NOT NULL REFERENCES catalog.transform_runs(execution_id),
+    stage TEXT NOT NULL CHECK (btrim(stage) <> ''),
+    attempt_no INTEGER NOT NULL CHECK (attempt_no > 0),
+    status TEXT NOT NULL CHECK (status IN ('RUNNING', 'SUCCEEDED', 'FAILED')),
+    started_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at TIMESTAMPTZ,
+    output_prefix TEXT NOT NULL CHECK (btrim(output_prefix) <> ''),
+    request_ref TEXT CHECK (request_ref IS NULL OR btrim(request_ref) <> ''),
+    request_sha256 TEXT CHECK (request_sha256 ~ '^[0-9a-f]{64}$'),
+    checkpoint_ref TEXT CHECK (checkpoint_ref IS NULL OR btrim(checkpoint_ref) <> ''),
+    checkpoint_sha256 TEXT CHECK (checkpoint_sha256 ~ '^[0-9a-f]{64}$'),
+    error_code TEXT CHECK (error_code IS NULL OR btrim(error_code) <> ''),
+    error_ref TEXT CHECK (error_ref IS NULL OR btrim(error_ref) <> ''),
+    retryable BOOLEAN,
+    UNIQUE (execution_id, stage, attempt_no),
+    CHECK ((status = 'RUNNING') = (finished_at IS NULL)),
+    CHECK (finished_at IS NULL OR finished_at >= started_at),
+    -- An attempt can be allocated before its request has been published.
+    CHECK ((request_ref IS NULL) = (request_sha256 IS NULL)),
+    CHECK ((status = 'SUCCEEDED') = (checkpoint_ref IS NOT NULL)),
+    CHECK ((checkpoint_ref IS NULL) = (checkpoint_sha256 IS NULL)),
+    CHECK (status <> 'SUCCEEDED' OR request_ref IS NOT NULL),
+    CHECK ((status = 'FAILED') = (error_code IS NOT NULL)),
+    CHECK ((status = 'FAILED') = (error_ref IS NOT NULL)),
+    CHECK ((status = 'FAILED') = (retryable IS NOT NULL))
+);
+
+CREATE UNIQUE INDEX stage_attempts_one_running_idx
+    ON catalog.stage_attempts (execution_id, stage) WHERE status = 'RUNNING';
+
 -- A build cannot accidentally point to an execution of another build.
 ALTER TABLE catalog.silver_builds ADD CONSTRAINT silver_builds_current_execution_fk
     FOREIGN KEY (silver_build_id, current_execution_id)
