@@ -21,6 +21,7 @@ from silver.lookup import lookup_build
 from orchestration.requests import RequestStore
 from silver.jobs.profile import settings as profile_settings
 from silver.profile_report import load_request, publish
+from silver.stage_attempts import StageAttemptCatalog
 
 ROOT = Path(os.getenv('RAG_APP_ROOT', Path(__file__).resolve().parents[1]))
 
@@ -233,6 +234,58 @@ def prepare_build(pointer: dict) -> dict:
         'decision': decision['decision'], 'execution_status': execution['status'],
         'pipeline_status': 'BUILD_PREPARED',
     }
+
+
+def prepare_profile_attempt(pointer: dict) -> dict:
+    """Bind one profile attempt to an immutable request before Spark starts."""
+    _, requests, context = context_for(pointer)
+    build_raw = read_uri(requests.store, pointer['build_request_ref'])
+    build = json.loads(build_raw)
+    build_digest = hashlib.sha256(build_raw).hexdigest()
+    
+    execution_id = str(UUID(build['execution_id']))
+    if execution_id != build['execution_id']:
+        raise ValueError('Noncanonical build execution UUID')
+    output_root = f"silver-profile/{build['silver_build_id']}/{execution_id}"
+    catalog = StageAttemptCatalog(connect_catalog)
+    attempt = catalog.get_or_start_attempt(
+        execution_id, 'PROFILE', max_attempts=3, output_root=requests.store.uri(output_root),
+    ) #Insert dữ liệu vào postgres
+    attempt_id = str(attempt['stage_attempt_id'])
+    prepared = {
+        **pointer, 'stage_attempt_id': attempt_id, 'attempt_no': attempt['attempt_no'],
+        'profile_status': attempt['status'],
+    }
+    if attempt['status'] == 'SUCCEEDED':
+        return {**prepared, 'profile_completion_ref': attempt['checkpoint_ref'],
+                'profile_completion_sha256': attempt['checkpoint_sha256'],
+                'pipeline_status': 'SOURCE_PROFILE_COMPLETE'}
+
+    output_key = f'{output_root}/{attempt_id}'
+    if attempt['output_prefix'] != requests.store.uri(output_key) + '/':
+        raise ValueError('Profile attempt output does not match the request location')
+    key = output_key + '/request.json'
+    request_ref = requests.store.uri(key)
+    if attempt['request_ref'] is not None and attempt['request_ref'] != request_ref:
+        raise ValueError('Profile attempt is bound to a different request')
+    expected = {
+        'record_version': 2, 'stage': 'P2-01_SOURCE_PROFILE',
+        'stage_attempt_id': attempt_id, 'attempt_no': attempt['attempt_no'],
+        'execution_id': execution_id, 'silver_build_id': build['silver_build_id'],
+        'snapshot_id': build['snapshot_id'], 'input_fingerprint': build['input_fingerprint'],
+        'bronze_run_id': build['bronze_run_id'], 'bronze_bucket': build['bronze_bucket'],
+        'build_request_ref': pointer['build_request_ref'], 'build_request_sha256': build_digest,
+        'inputs': build['inputs'], 'code': build['code'], 'config': build['config'],
+        'dependencies': build['dependencies'], 'spark_version': build['spark_version'],
+        'spark_image': build['spark_image'], 'output_key': output_key,
+    }
+    requests.get_or_create(key, lambda: expected)
+    request, digest = load_request(requests.store, request_ref)
+    if request != expected:
+        raise ValueError('Persisted profile request differs from the selected build and attempt')
+    catalog.record_request(attempt_id, request_ref=request_ref, request_sha256=digest)
+    return {**prepared, 'profile_request_ref': request_ref, 'profile_request_sha256': digest,
+            'spark_image': build['spark_image'], 'pipeline_status': 'PROFILE_REQUEST_READY'}
 
 
 def catalog_decision(pointer: dict) -> dict:

@@ -2,7 +2,9 @@
 import hashlib
 import json
 import os
+import re
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import boto3
 from botocore.config import Config
@@ -41,12 +43,12 @@ def publish(store, key, document):
 def load_request(store, ref):
     raw = read_ref(store, ref)
     request = json.loads(raw)
-    if request.get('stage') != 'P2-01_SOURCE_PROFILE' or set(request.get('inputs', {})) != CONFIGS:
+    if (not isinstance(request, dict) or request.get('stage') != 'P2-01_SOURCE_PROFILE'
+            or not isinstance(request.get('inputs'), dict) or set(request['inputs']) != CONFIGS):
         raise ValueError('Invalid source profile request')
-    from uuid import UUID
     if str(UUID(request['execution_id'])) != request['execution_id']:
         raise ValueError('Noncanonical execution UUID')
-    expected_prefix = f"silver-profile/{request['silver_build_id']}/{request['execution_id']}"
+    expected_prefix = f"silver-profile/{request['silver_build_id']}/{request['execution_id']}/{request['stage_attempt_id']}"
     if request['output_key'] != expected_prefix:
         raise ValueError('Unexpected profile output prefix')
     for files in request['inputs'].values():
