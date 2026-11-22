@@ -1,6 +1,8 @@
 """Full-value source profiling. No normalization, joins or row deletion."""
 from datetime import datetime, timezone
 
+from silver.profile_errors import ProfileFailure, classify_exception
+
 CONFIG_KEYS = {
     'metadata': ['id'], 'content': ['id'],
     'relationships': ['doc_id', 'other_doc_id', 'relationship'],
@@ -145,16 +147,18 @@ def profile_all(spark, request, publish):
     for name in CONFIG_KEYS:
         try:
             report = profile_config(spark, name, request['inputs'][name], request['config'])
-        except Exception:
+        except Exception as error:
             publish(name, {
                 **identity, 'stage': 'SOURCE_PROFILE', 'config': name,
-                'status': 'FAILED', 'error_code': 'SOURCE_PROFILE_ERROR',
+                'status': 'FAILED', **classify_exception(error),
                 'input_files': request['inputs'][name], 'finished_at': now(),
             })
             raise
         report.update(identity)
         artifact = publish(name, report)
         if report['status'] != 'SUCCEEDED':
-            raise RuntimeError(f'Profiling {name} has blocking results; inspect its report')
+            errors = report['blocking_errors']
+            raise ProfileFailure(errors[0]['code'] if errors else 'SOURCE_PROFILE_UNKNOWN_ERROR',
+                                 config=name, blocking_errors=errors)
         reports[name] = artifact
     return reports

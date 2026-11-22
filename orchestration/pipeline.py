@@ -20,6 +20,7 @@ from silver.identity import canonical_bytes, make_build_spec
 from silver.lookup import lookup_build
 from orchestration.requests import RequestStore
 from silver.jobs.profile import settings as profile_settings
+from silver.profile_errors import BLOCKING_CODES, classify_failure
 from silver.profile_report import load_request, publish
 from silver.stage_attempts import StageAttemptCatalog
 
@@ -155,6 +156,7 @@ def prepare_build(pointer: dict) -> dict:
 
     code_paths = {
         'profile': 'silver/jobs/profile.py',
+        'profile_errors': 'silver/profile_errors.py',
         'report_io': 'silver/profile_report.py',
         'entrypoint': 'orchestration/jobs/profile.py',
         'identity': 'silver/identity.py',
@@ -288,82 +290,78 @@ def prepare_profile_attempt(pointer: dict) -> dict:
             'spark_image': build['spark_image'], 'pipeline_status': 'PROFILE_REQUEST_READY'}
 
 
-def catalog_decision(pointer: dict) -> dict:
-    bronze, requests, context = context_for(pointer)
-    frozen = requests.read(context['request_root'] + '/bronze-result.json')
-    if frozen is None:
-        raise ValueError('Verified Bronze result is missing')
-    report_ref = frozen['report_ref']
-    result = {**json.loads(read_uri(bronze, report_ref)), 'report_ref': report_ref}
-    source_plan = json.loads(read_uri(bronze, frozen['plan_ref']))
-    profile_paths = {'profile': 'silver/jobs/profile.py',
-                     'report_io': 'silver/profile_report.py',
-                     'entrypoint': 'orchestration/jobs/profile.py'}
-    source_files = {name: str(ROOT / path) for name, path in profile_paths.items()}
-    source_files.update(identity=str(ROOT / 'silver/identity.py'),
-                        catalog=str(ROOT / 'silver/builds.py'),
-                        lookup=str(ROOT / 'silver/lookup.py'),
-                        orchestration=str(Path(__file__).resolve()))
-    config = profile_settings()
-    dependencies = {name: version(name) for name in ('rag-office', 'boto3', 'psycopg2-binary')}
-    dependencies['pyspark'] = '4.1.1'
-    profile_code = {name: {'path': path, 'sha256': hashlib.sha256((ROOT / path).read_bytes()).hexdigest()}
-                    for name, path in profile_paths.items()}
-    measured = {(f['config'], f['split'], f['source_path']): f for f in result['files']}
-    inputs = {name: [] for name in config['key_columns']}
-    bucket = source_plan['storage']['bucket']
-    for item in source_plan['files']:
-        measurement = measured[(item['config'], item['split'], item['source_path'])]
-        inputs[item['config']].append({
-            'ref': f"s3://{bucket}/{item['storage_path']}", 'config': item['config'],
-            'split': item['split'], 'source_path': item['source_path'],
-            'sha256': measurement['actual_sha256'], 'size_bytes': measurement['actual_size_bytes'],
-            'source_reported_schema': item['source_reported_schema'],
-            'source_reported_num_rows': item.get('source_reported_num_rows'),
-        })
-    spec = make_build_spec(download_result=result, source_plan=source_plan,
-                           source_files=source_files, config=config, dependencies=dependencies)
-    catalog = BuildCatalog(connect_catalog)
-    max_attempts = context['settings'].get('max_attempts', 3)
-    for attempt in range(1, max_attempts + 1):
-        key = f"{context['request_root']}/silver/profile/attempt-{attempt:03d}.json"
-        def new_request():
-            execution_id = str(uuid4())
-            return {
-                'stage': 'P2-01_SOURCE_PROFILE', 'bronze_run_id': context['bronze_run_id'],
-                'bronze_bucket': bucket, 'execution_id': execution_id,
-                'snapshot_id': spec.snapshot_id, 'silver_build_id': spec.silver_build_id,
-                'input_fingerprint': spec.input_fingerprint, 'plan_ref': frozen['plan_ref'],
-                'report_ref': report_ref, 'config': config, 'dependencies': dependencies,
-                'inputs': inputs, 'profile_code': profile_code, 'spark_version': '4.1.1',
-                'output_key': f'silver-profile/{spec.silver_build_id}/{execution_id}',
-                'spark_image': os.getenv('SPARK_IMAGE', 'rag-office-spark:4.1.1'),
-            }
-        request = requests.get_or_create(key, new_request)
-        decision = lookup_build(
-            download_result=result, source_plan=source_plan, source_files=source_files,
-            config=config, dependencies=dependencies, execution_id=request['execution_id'],
-            catalog=catalog, read_bytes=lambda ref: read_uri(bronze, ref),
-            airflow_dag_run_id=context['airflow_dag_run_id'],
-            output_prefix=f"s3://{os.getenv('MINIO_SILVER_BUCKET', 'silver')}/builds/{spec.silver_build_id}/attempts/{request['execution_id']}/",
-            max_attempts=max_attempts,
-            # No business manifest/verifier exists yet. Never claim safe reuse
-            # by supplying a callback that unconditionally returns True.
-            verify_manifest=None,
-        )
-        execution = decision['execution']
-        if decision['decision'] == 'EXISTING' and execution['status'] == 'FAILED':
-            continue
-        summary = {
-            **pointer, 'silver_build_id': spec.silver_build_id,
-            'execution_id': request['execution_id'], 'decision': decision['decision'],
-            'execution_status': execution['status'], 'request_ref': requests.store.uri(key),
-            'pipeline_status': 'AWAITING_SOURCE_PROFILE', 'transform_launched': False,
-            'profile_request_ref': requests.store.uri(key),
-            'spark_image': request['spark_image'],
-        }
-        return summary
-    raise RuntimeError('Silver attempt budget exhausted')
+def record_profile_failure(pointer: dict, outcome: dict) -> dict:
+    _, requests, _ = context_for(pointer)
+    store = requests.store
+    request_ref = pointer['profile_request_ref']
+    request, digest = load_request(store, request_ref)
+    if digest != pointer['profile_request_sha256']:
+        raise ValueError('Profile request hash differs from the prepared attempt')
+    for field in ('execution_id', 'silver_build_id', 'stage_attempt_id', 'spark_image'):
+        if request[field] != pointer[field]:
+            raise ValueError(f'Profile request does not match the prepared {field}')
+    root = request['output_key']
+    receipt = json.loads(store.read_bytes(root + '/container.json'))
+    outcome_raw = store.read_bytes(root + '/container-result.json')
+    saved = json.loads(outcome_raw)
+    identity = {
+        'record_version': 1, 'silver_build_id': request['silver_build_id'],
+        'execution_id': request['execution_id'], 'stage_attempt_id': request['stage_attempt_id'],
+        'request_ref': request_ref, 'request_sha256': digest,
+        'container_name': f"rag-silver-{request['stage_attempt_id']}",
+        'image': request['spark_image'],
+        'command': ['/opt/spark/jobs/profile.py', '--request-ref', request_ref,
+                    '--execution-id', request['execution_id'],
+                    '--stage-attempt-id', request['stage_attempt_id']],
+    }
+    for document in (receipt, saved):
+        if (not isinstance(document, dict)
+                or any(document.get(key) != value for key, value in identity.items())
+                or not isinstance(document.get('container_id'), str) or not document['container_id']):
+            raise ValueError('Docker evidence does not match the profile attempt')
+    if (saved != outcome or saved['container_id'] != receipt['container_id']
+            or saved.get('container_state') not in {'exited', 'dead'}
+            or type(saved.get('exit_code')) is not int):
+        raise ValueError('No matching terminal container result')
+    if saved['container_state'] == 'exited' and saved['exit_code'] == 0:
+        raise ValueError('A successful container cannot be recorded as failed')
+
+    failure_key = root + '/failure.json'
+    failure_raw = store.read_optional(failure_key)
+    failure = None
+    error_code = 'SOURCE_PROFILE_UNKNOWN_ERROR'
+    if failure_raw is not None:
+        failure = json.loads(failure_raw)
+        if (not isinstance(failure, dict) or failure.get('stage') != 'SOURCE_PROFILE'
+                or failure.get('status') != 'FAILED'
+                or any(failure.get(key) != identity[key] for key in
+                       ('silver_build_id', 'execution_id', 'stage_attempt_id', 'request_sha256'))
+                or not isinstance(failure.get('error_code'), str) or not failure['error_code'].strip()):
+            raise ValueError('Job failure does not match the profile attempt')
+        error_code = failure['error_code']
+        # A known data blocker takes precedence over a claimed temporary error.
+        blockers = failure.get('blocking_errors', [])
+        if not isinstance(blockers, list) or any(not isinstance(item, dict) for item in blockers):
+            raise ValueError('Invalid profile blocking errors')
+        if blockers:
+            error_code = next((item['code'] for item in blockers
+                               if item.get('code') in BLOCKING_CODES), 'SOURCE_PROFILE_UNKNOWN_ERROR')
+    classification = classify_failure(error_code) 
+    artifact = publish(store, root + '/attempt-failure.json', {
+        **identity, 'container_id': saved['container_id'],
+        'container_state': saved['container_state'], 'exit_code': saved['exit_code'],
+        'container_result_ref': store.uri(root + '/container-result.json'),
+        'container_result_sha256': hashlib.sha256(outcome_raw).hexdigest(),
+        'job_failure_ref': store.uri(failure_key) if failure is not None else None,
+        'job_failure_sha256': hashlib.sha256(failure_raw).hexdigest() if failure_raw is not None else None,
+        'job_failure': failure, **classification,
+    })
+    StageAttemptCatalog(connect_catalog).mark_failed(
+        request['stage_attempt_id'], error_code=classification['error_code'],
+        error_ref=artifact['ref'], retryable=classification['retryable'],
+    )
+    return {**pointer, 'profile_status': 'FAILED', 'profile_error_ref': artifact['ref'],
+            **classification, 'pipeline_status': 'SOURCE_PROFILE_FAILED'}
 
 
 def finish_profile(pointer):
