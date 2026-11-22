@@ -29,6 +29,18 @@ class StageAttemptCatalog:
     def __init__(self, connect: Callable):
         self._connect = connect
 
+    def get_latest_attempt(self, execution_id: str, stage: str) -> dict | None:
+        """Read recovery evidence even after the parent execution has finished."""
+        execution_id = _canonical_execution_id(execution_id)
+        _validate({'stage': stage})
+        with transaction(self._connect) as cursor:
+            cursor.execute('''
+                SELECT * FROM catalog.stage_attempts
+                WHERE execution_id = %s AND stage = %s
+                ORDER BY attempt_no DESC LIMIT 1
+            ''', (execution_id, stage))
+            return cursor.fetchone()
+
     def get_or_start_attempt(
         self, execution_id: str, stage: str, *, max_attempts: int, output_root: str,
     ) -> dict:

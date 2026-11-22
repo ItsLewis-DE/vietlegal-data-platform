@@ -1,13 +1,15 @@
 from datetime import datetime, timedelta, timezone
+import os
+
 from airflow.sdk import DAG, task, get_current_context
-from orchestration.spark_adapter import spark_task
 
 with DAG(
     dag_id='bronze_to_silver', start_date=datetime(2026, 1, 1, tzinfo=timezone.utc),
     schedule=None, catchup=False, max_active_runs=1,
     default_args={'retries': 2, 'retry_delay': timedelta(seconds=30)},
     tags=['bronze', 'silver', 'source-profile'],
-    doc_md='Bronze → sequential config profiling in one Spark container. Profile completion does not publish a Silver corpus.',
+    doc_md='Bronze → Silver build preparation → independently retryable source profile. '
+           'Profile completion leaves the build execution RUNNING for later Silver stages.',
 ) as dag:
     @task
     def prepare():
@@ -32,23 +34,30 @@ with DAG(
 
     @task
     def prepare_silver(pointer):
-        from orchestration.pipeline import catalog_decision
-        result = catalog_decision(pointer)
-        print('Metadata prepared:', result)
-        return result
+        from orchestration.pipeline import prepare_build
+        return prepare_build(pointer)
 
-    @task(trigger_rule='all_done', retries=0)
-    def check_profile(prepared):
-        from orchestration.pipeline import finish_profile
-        return finish_profile(prepared)
+    # Leave time after the two-hour container wait to persist/reconcile evidence.
+    # Airflow's three task invocations and the catalog's three Spark attempts are
+    # separate budgets. A transport retry does not allocate another Spark attempt.
+    @task(retries=2, retry_delay=timedelta(seconds=30),
+          execution_timeout=timedelta(hours=2, minutes=10), max_active_tis_per_dag=1)
+    def source_profile(pointer):
+        from airflow.exceptions import AirflowFailException
+        from orchestration.pipeline import ProfileExecutionFailed, run_source_profile
+
+        environment = {
+            'AWS_ACCESS_KEY_ID': os.environ['MINIO_SILVER_ACCESS_KEY'],
+            'AWS_SECRET_ACCESS_KEY': os.environ['MINIO_SILVER_SECRET_KEY'],
+            'AWS_DEFAULT_REGION': os.getenv('MINIO_REGION', 'us-east-1'),
+            'MINIO_ENDPOINT': os.environ['MINIO_ENDPOINT'],
+            'MINIO_OPS_BUCKET': os.getenv('MINIO_OPS_BUCKET', 'ops'),
+        }
+        try:
+            return run_source_profile(pointer, environment)
+        except ProfileExecutionFailed as error:
+            # Only a confirmed terminal profile failure suppresses Airflow retry.
+            raise AirflowFailException(str(error)) from None
 
     prepared = prepare_silver(download_ingestion(plan_ingestion(pin_source(prepare()))))
-    profile = spark_task(
-        task_id='source_profile', job_path='/opt/spark/jobs/profile.py',
-        request_ref="{{ ti.xcom_pull(task_ids='prepare_silver')['profile_request_ref'] }}",
-        execution_id="{{ ti.xcom_pull(task_ids='prepare_silver')['execution_id'] }}",
-        image="{{ ti.xcom_pull(task_ids='prepare_silver')['spark_image'] }}",
-        minio_conn_id='minio_silver',
-    ) #Chạy dockeroperator job
-    checked = check_profile(prepared)
-    prepared >> profile >> checked
+    source_profile(prepared)

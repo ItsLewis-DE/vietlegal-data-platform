@@ -19,6 +19,7 @@ from silver.db import connect_catalog
 from silver.identity import canonical_bytes, make_build_spec
 from silver.lookup import lookup_build
 from orchestration.requests import RequestStore
+from orchestration.spark_adapter import run_profile_container
 from silver.jobs.profile import settings as profile_settings
 from silver.profile_errors import BLOCKING_CODES, classify_failure
 from silver.profile_report import (
@@ -27,6 +28,15 @@ from silver.profile_report import (
 from silver.stage_attempts import StageAttemptCatalog
 
 ROOT = Path(os.getenv('RAG_APP_ROOT', Path(__file__).resolve().parents[1]))
+MAX_PROFILE_ATTEMPTS = 3
+
+
+class ProfileRetryRequired(RuntimeError):
+    """A confirmed temporary failure needs another Airflow task invocation."""
+
+
+class ProfileExecutionFailed(RuntimeError):
+    """The build execution has a confirmed terminal profile failure."""
 
 
 def storage(role: str, bucket: str) -> Storage:
@@ -133,8 +143,7 @@ def prepare_build(pointer: dict) -> dict:
     """Persist one build execution request before calling the catalog.
 
     Redelivery reads the same UUID after a lost MinIO or PostgreSQL response.
-    Stage attempts are allocated by the profile task in the next phase.
-    The existing DAG continues to use catalog_decision during the transition.
+    Stage attempts are allocated independently by the source_profile task.
     """
     bronze, requests, context = context_for(pointer)
     frozen = requests.read(context['request_root'] + '/bronze-result.json')
@@ -253,7 +262,8 @@ def prepare_profile_attempt(pointer: dict) -> dict:
     output_root = f"silver-profile/{build['silver_build_id']}/{execution_id}"
     catalog = StageAttemptCatalog(connect_catalog)
     attempt = catalog.get_or_start_attempt(
-        execution_id, 'PROFILE', max_attempts=3, output_root=requests.store.uri(output_root),
+        execution_id, 'PROFILE', max_attempts=MAX_PROFILE_ATTEMPTS,
+        output_root=requests.store.uri(output_root),
     ) #Insert dữ liệu vào postgres
     attempt_id = str(attempt['stage_attempt_id'])
     prepared = {
@@ -356,43 +366,62 @@ def record_profile_failure(pointer: dict, outcome: dict) -> dict:
             **classification, 'pipeline_status': 'SOURCE_PROFILE_FAILED'}
 
 
-def finish_profile(pointer):
-    """Accept reports only after the matching container has definitively exited."""
-    import docker
-    if not isinstance(pointer, dict) or 'execution_id' not in pointer:
-        raise ValueError('No prepared profiling execution')
-    client = docker.from_env() #tạo client để giao tiếp với docker
-    try:
-        container = client.containers.get(f"rag-silver-{pointer['execution_id']}")
-        container.reload()
-        expected_command = [
-            '/opt/spark/jobs/profile.py', '--request-ref', pointer['profile_request_ref'],
-            '--execution-id', pointer['execution_id'],
-        ]
-        config = container.attrs['Config']
-        if (container.labels.get('rag-office.stage') != 'source-profile'
-                or config.get('Cmd') != expected_command
-                or config.get('Image') != pointer['spark_image']):
-            raise RuntimeError('Container command/image does not match the profiling request')
-        if container.status not in {'exited', 'dead'}:
-            raise RuntimeError('Profiling job state is unknown or still active; no automatic failure/takeover')
-        exit_code = container.attrs['State']['ExitCode']
-    finally:
-        client.close()
+#Đánh dấu exec và build là failed
+def _fail_profile_execution(attempt: dict) -> None:
+    """Finish only confirmed non-retryable failures or exhausted stage attempts."""
+    if (attempt['status'] != 'FAILED'
+            or (attempt['retryable'] and attempt['attempt_no'] < MAX_PROFILE_ATTEMPTS)):
+        raise InvalidTransition('Profile failure does not terminate the execution')
+    error_code = ('SOURCE_PROFILE_ATTEMPT_BUDGET_EXHAUSTED' if attempt['retryable']
+                  else attempt['error_code'])
+    # fail() accepts redelivery of the exact same error code/ref after a lost
+    # commit reply. Do not catch transport errors and claim the update succeeded.
+    BuildCatalog(connect_catalog).fail(
+        str(attempt['execution_id']), error_code=error_code, error_ref=attempt['error_ref'],
+    )
+    raise ProfileExecutionFailed(f"{error_code}; inspect {attempt['error_ref']}")
+
+
+def run_source_profile(pointer: dict, environment: dict[str, str]) -> dict:
+    """Handle one profile attempt per task invocation, recovering existing work."""
     _, requests, _ = context_for(pointer)
-    request, digest = load_request(requests.store, pointer['profile_request_ref'])
-    try:
-        if exit_code != 0:
-            raise ValueError('Profiling container failed')
-    except Exception:
-        # Container is confirmed stopped. Error evidence is stable on redelivery.
-        error_key = request['output_key'] + '/gate-failure.json'
-        artifact = publish(requests.store, error_key, {
-            'execution_id': request['execution_id'], 'silver_build_id': request['silver_build_id'],
-            'error_code': 'SOURCE_PROFILE_GATE_FAILED', 'request_sha256': digest,
+    store = requests.store
+    build_raw = read_uri(store, pointer['build_request_ref'])
+    build = json.loads(build_raw)
+    if (hashlib.sha256(build_raw).hexdigest() != pointer['build_request_sha256']
+            or any(build[field] != pointer[field] for field in ('silver_build_id', 'execution_id'))):
+        raise ValueError('Build request differs from the prepared execution')
+    catalog = StageAttemptCatalog(connect_catalog)
+    previous = catalog.get_latest_attempt(pointer['execution_id'], 'PROFILE')
+    if previous is not None:
+        expected_prefix = store.uri(
+            f"silver-profile/{build['silver_build_id']}/{build['execution_id']}/{previous['stage_attempt_id']}"
+        ) + '/'
+        if previous['output_prefix'] != expected_prefix:
+            raise ValueError('Profile attempt belongs to a different output location')
+        if (previous['status'] == 'FAILED'
+                and (not previous['retryable'] or previous['attempt_no'] >= MAX_PROFILE_ATTEMPTS)):
+            # This also runs when the previous invocation committed build failure
+            # but Airflow did not receive the reply. No new attempt is allocated.
+            _fail_profile_execution(previous)
+
+    prepared = prepare_profile_attempt(pointer)
+    if prepared['profile_status'] == 'SUCCEEDED':
+        return prepared
+    outcome = run_profile_container(prepared, store, environment)
+    if outcome['container_state'] == 'exited' and outcome['exit_code'] == 0:
+        return record_profile_success(prepared, outcome)
+
+    failure = record_profile_failure(prepared, outcome)
+    if not failure['retryable'] or failure['attempt_no'] >= MAX_PROFILE_ATTEMPTS:
+        _fail_profile_execution({
+            'status': 'FAILED', 'execution_id': failure['execution_id'],
+            'attempt_no': failure['attempt_no'], 'retryable': failure['retryable'],
+            'error_code': failure['error_code'], 'error_ref': failure['profile_error_ref'],
         })
-        BuildCatalog(connect_catalog).fail(request['execution_id'], error_code='SOURCE_PROFILE_GATE_FAILED',
-                                           error_ref=artifact['ref'])
-        raise RuntimeError('Source profile failed; inspect gate-failure.json and per-config reports') from None
-    # This is only a stage completion; leave the Silver build RUNNING for P2-02+.
-    return {**pointer, 'pipeline_status': 'SOURCE_PROFILE_COMPLETE', 'transform_launched': True}
+    # Airflow retries only this task. The next invocation allocates a new UUID
+    # because the catalog now contains a confirmed FAILED, retryable attempt.
+    raise ProfileRetryRequired(
+        f"Profile attempt {failure['attempt_no']}/{MAX_PROFILE_ATTEMPTS} failed: "
+        f"{failure['error_code']}; inspect {failure['profile_error_ref']}"
+    )
