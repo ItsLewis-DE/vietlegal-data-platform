@@ -21,7 +21,9 @@ from silver.lookup import lookup_build
 from orchestration.requests import RequestStore
 from silver.jobs.profile import settings as profile_settings
 from silver.profile_errors import BLOCKING_CODES, classify_failure
-from silver.profile_report import load_request, publish
+from silver.profile_report import (
+    load_completion, load_container_result, load_request, publish, publish_completion,
+)
 from silver.stage_attempts import StageAttemptCatalog
 
 ROOT = Path(os.getenv('RAG_APP_ROOT', Path(__file__).resolve().parents[1]))
@@ -258,11 +260,6 @@ def prepare_profile_attempt(pointer: dict) -> dict:
         **pointer, 'stage_attempt_id': attempt_id, 'attempt_no': attempt['attempt_no'],
         'profile_status': attempt['status'],
     }
-    if attempt['status'] == 'SUCCEEDED':
-        return {**prepared, 'profile_completion_ref': attempt['checkpoint_ref'],
-                'profile_completion_sha256': attempt['checkpoint_sha256'],
-                'pipeline_status': 'SOURCE_PROFILE_COMPLETE'}
-
     output_key = f'{output_root}/{attempt_id}'
     if attempt['output_prefix'] != requests.store.uri(output_key) + '/':
         raise ValueError('Profile attempt output does not match the request location')
@@ -281,48 +278,43 @@ def prepare_profile_attempt(pointer: dict) -> dict:
         'dependencies': build['dependencies'], 'spark_version': build['spark_version'],
         'spark_image': build['spark_image'], 'output_key': output_key,
     }
-    requests.get_or_create(key, lambda: expected)
+    if attempt['status'] != 'SUCCEEDED':
+        requests.get_or_create(key, lambda: expected)
     request, digest = load_request(requests.store, request_ref)
     if request != expected:
         raise ValueError('Persisted profile request differs from the selected build and attempt')
+    ready = {**prepared, 'profile_request_ref': request_ref, 'profile_request_sha256': digest,
+             'spark_image': build['spark_image']}
+    if attempt['status'] == 'SUCCEEDED':
+        if attempt['request_ref'] != request_ref or attempt['request_sha256'] != digest:
+            raise ValueError('Completed profile request differs from the catalog')
+        load_completion(requests.store, ready, attempt['checkpoint_ref'], attempt['checkpoint_sha256'])
+        return {**ready, 'profile_completion_ref': attempt['checkpoint_ref'],
+                'profile_completion_sha256': attempt['checkpoint_sha256'],
+                'pipeline_status': 'SOURCE_PROFILE_COMPLETE'}
     catalog.record_request(attempt_id, request_ref=request_ref, request_sha256=digest)
-    return {**prepared, 'profile_request_ref': request_ref, 'profile_request_sha256': digest,
-            'spark_image': build['spark_image'], 'pipeline_status': 'PROFILE_REQUEST_READY'}
+    return {**ready, 'pipeline_status': 'PROFILE_REQUEST_READY'}
+
+
+def record_profile_success(pointer: dict, outcome: dict) -> dict:
+    """Publish the checkpoint before recording stage success; redelivery is safe."""
+    _, requests, _ = context_for(pointer)
+    artifact = publish_completion(requests.store, pointer, outcome)
+    StageAttemptCatalog(connect_catalog).mark_succeeded(
+        pointer['stage_attempt_id'], checkpoint_ref=artifact['ref'],
+        checkpoint_sha256=artifact['sha256'],
+    )
+    # Completing PROFILE leaves the build execution RUNNING for later stages.
+    return {**pointer, 'profile_status': 'SUCCEEDED',
+            'profile_completion_ref': artifact['ref'], 'profile_completion_sha256': artifact['sha256'],
+            'pipeline_status': 'SOURCE_PROFILE_COMPLETE'}
 
 
 def record_profile_failure(pointer: dict, outcome: dict) -> dict:
     _, requests, _ = context_for(pointer)
     store = requests.store
-    request_ref = pointer['profile_request_ref']
-    request, digest = load_request(store, request_ref)
-    if digest != pointer['profile_request_sha256']:
-        raise ValueError('Profile request hash differs from the prepared attempt')
-    for field in ('execution_id', 'silver_build_id', 'stage_attempt_id', 'spark_image'):
-        if request[field] != pointer[field]:
-            raise ValueError(f'Profile request does not match the prepared {field}')
+    request, digest, identity, saved, outcome_raw = load_container_result(store, pointer, outcome)
     root = request['output_key']
-    receipt = json.loads(store.read_bytes(root + '/container.json'))
-    outcome_raw = store.read_bytes(root + '/container-result.json')
-    saved = json.loads(outcome_raw)
-    identity = {
-        'record_version': 1, 'silver_build_id': request['silver_build_id'],
-        'execution_id': request['execution_id'], 'stage_attempt_id': request['stage_attempt_id'],
-        'request_ref': request_ref, 'request_sha256': digest,
-        'container_name': f"rag-silver-{request['stage_attempt_id']}",
-        'image': request['spark_image'],
-        'command': ['/opt/spark/jobs/profile.py', '--request-ref', request_ref,
-                    '--execution-id', request['execution_id'],
-                    '--stage-attempt-id', request['stage_attempt_id']],
-    }
-    for document in (receipt, saved):
-        if (not isinstance(document, dict)
-                or any(document.get(key) != value for key, value in identity.items())
-                or not isinstance(document.get('container_id'), str) or not document['container_id']):
-            raise ValueError('Docker evidence does not match the profile attempt')
-    if (saved != outcome or saved['container_id'] != receipt['container_id']
-            or saved.get('container_state') not in {'exited', 'dead'}
-            or type(saved.get('exit_code')) is not int):
-        raise ValueError('No matching terminal container result')
     if saved['container_state'] == 'exited' and saved['exit_code'] == 0:
         raise ValueError('A successful container cannot be recorded as failed')
 
@@ -346,7 +338,7 @@ def record_profile_failure(pointer: dict, outcome: dict) -> dict:
         if blockers:
             error_code = next((item['code'] for item in blockers
                                if item.get('code') in BLOCKING_CODES), 'SOURCE_PROFILE_UNKNOWN_ERROR')
-    classification = classify_failure(error_code) 
+    classification = classify_failure(error_code)
     artifact = publish(store, root + '/attempt-failure.json', {
         **identity, 'container_id': saved['container_id'],
         'container_state': saved['container_state'], 'exit_code': saved['exit_code'],
