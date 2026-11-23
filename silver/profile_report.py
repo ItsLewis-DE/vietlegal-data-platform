@@ -82,7 +82,7 @@ def load_container_result(
         'request_ref': request_ref, 'request_sha256': digest,
         'container_name': f"rag-silver-{request['stage_attempt_id']}",
         'image': request['spark_image'],
-        'command': ['/opt/spark/jobs/profile.py', '--request-ref', request_ref,
+        'command': ['/opt/spark/jobs/source_profile.py', '--request-ref', request_ref,
                     '--execution-id', request['execution_id'],
                     '--stage-attempt-id', request['stage_attempt_id']],
     }

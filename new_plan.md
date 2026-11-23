@@ -78,7 +78,7 @@ Nếu Airflow hết lượt trong lúc trạng thái container còn chưa xác �
 
 **Gate kết thúc.** `P1` gặp lỗi tạm thời và dừng, `source_profile` tự retry với `P2`, checkpoint trỏ đúng `P2`. `prepare_silver` và các task Bronze vẫn giữ kết quả cũ. Nếu `P1` còn chạy, lần retry chỉ theo dõi `P1`. Sau khi profile hoàn thành, build ở `RUNNING` và trạng thái `PROFILE` là `SUCCEEDED`.
 
-**Vị trí đề xuất.** `orchestration/dags/bronze_to_silver.py`, `orchestration/pipeline.py`, `orchestration/spark_adapter.py`, `orchestration/jobs/profile.py`, `silver/profile_report.py`.
+**Vị trí đề xuất.** `orchestration/dags/bronze_to_silver.py`, `orchestration/pipeline.py`, `orchestration/spark_adapter.py`, `orchestration/jobs/source_profile.py`, `silver/profile_report.py`.
 
 ## 5. Phase 3 — Nghiệm thu và chuyển sang luồng mới
 

@@ -31,7 +31,7 @@ def run_profile_container(pointer, store, environment, *, client_factory=None,
         raise ValueError('Noncanonical stage attempt UUID')
 
     name = f'rag-silver-{attempt_id}'
-    command = ['/opt/spark/jobs/profile.py', '--request-ref', request_ref,
+    command = ['/opt/spark/jobs/source_profile.py', '--request-ref', request_ref,
                '--execution-id', request['execution_id'], '--stage-attempt-id', attempt_id]
     identity = {
         'record_version': 1, 'silver_build_id': request['silver_build_id'],

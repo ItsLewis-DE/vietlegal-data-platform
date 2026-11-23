@@ -169,7 +169,7 @@ def prepare_build(pointer: dict) -> dict:
         'profile': 'silver/jobs/profile.py',
         'profile_errors': 'silver/profile_errors.py',
         'report_io': 'silver/profile_report.py',
-        'entrypoint': 'orchestration/jobs/profile.py',
+        'entrypoint': 'orchestration/jobs/source_profile.py',
         'identity': 'silver/identity.py',
         'catalog': 'silver/builds.py',
         'stage_catalog': 'silver/stage_attempts.py',
