@@ -38,7 +38,7 @@ def dataset_evidence(store: Storage, ref: str, df: DataFrame, row_count: int) ->
 
 def lineage_config(spark: SparkSession, name: str, request: dict, store: Storage) -> dict:
     from pyspark.sql import functions as F
-    item = request['inputs'][name]:
+    item = request['inputs'][name]
     df = spark.read.option('ignoreCorruptFiles', 'false').option('ignoreMissingFiles', 'false').parquet(
         item['ref'].replace('s3://', 's3a://', 1))
     enriched = attach_locator(df, item, snapshot_id=request['snapshot_id'],
