@@ -8,8 +8,8 @@ with DAG(
     schedule=None, catchup=False, max_active_runs=1,
     default_args={'retries': 2, 'retry_delay': timedelta(seconds=30)},
     tags=['bronze', 'silver', 'source-profile'],
-    doc_md='Bronze → Silver build preparation → independently retryable source profile. '
-           'Profile completion leaves the build execution RUNNING for later Silver stages.',
+    doc_md='Bronze → Silver build preparation → source profile → source lineage. '
+           'Each source stage retries independently; the execution stays RUNNING for later Silver stages.',
 ) as dag:
     @task
     def prepare():
@@ -59,5 +59,23 @@ with DAG(
             # Only a confirmed terminal profile failure suppresses Airflow retry.
             raise AirflowFailException(str(error)) from None
 
+    @task(retries=2, retry_delay=timedelta(seconds=30),
+          execution_timeout=timedelta(hours=2, minutes=10), max_active_tis_per_dag=1)
+    def source_lineage(pointer):
+        from airflow.exceptions import AirflowFailException
+        from orchestration.pipeline import LineageExecutionFailed, run_source_lineage
+
+        environment = {
+            'AWS_ACCESS_KEY_ID': os.environ['MINIO_SILVER_ACCESS_KEY'],
+            'AWS_SECRET_ACCESS_KEY': os.environ['MINIO_SILVER_SECRET_KEY'],
+            'AWS_DEFAULT_REGION': os.getenv('MINIO_REGION', 'us-east-1'),
+            'MINIO_ENDPOINT': os.environ['MINIO_ENDPOINT'],
+            'MINIO_OPS_BUCKET': os.getenv('MINIO_OPS_BUCKET', 'ops'),
+        }
+        try:
+            return run_source_lineage(pointer, environment)
+        except LineageExecutionFailed as error:
+            raise AirflowFailException(str(error)) from None
+
     prepared = prepare_silver(download_ingestion(plan_ingestion(pin_source(prepare()))))
-    source_profile(prepared)
+    source_lineage(source_profile(prepared))

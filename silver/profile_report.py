@@ -72,20 +72,31 @@ def load_container_result(
     for field in ('execution_id', 'silver_build_id', 'stage_attempt_id', 'spark_image'):
         if request[field] != pointer[field]:
             raise ValueError(f'Profile request does not match the prepared {field}')
-    root = request['output_key']
-    receipt = json.loads(store.read_bytes(root + '/container.json'))
-    raw = store.read_bytes(root + '/container-result.json')
-    saved = json.loads(raw)
-    identity = {
+    identity = container_identity(request, request_ref, digest,
+                                  job_path='/opt/spark/jobs/source_profile.py', prefix='rag-silver-')
+    saved, raw = load_container_evidence(store, request['output_key'], identity, outcome)
+    return request, digest, identity, saved, raw
+
+
+def container_identity(request: dict, request_ref: str, digest: str, *,
+                       job_path: str, prefix: str) -> dict:
+    return {
         'record_version': 1, 'silver_build_id': request['silver_build_id'],
         'execution_id': request['execution_id'], 'stage_attempt_id': request['stage_attempt_id'],
         'request_ref': request_ref, 'request_sha256': digest,
-        'container_name': f"rag-silver-{request['stage_attempt_id']}",
+        'container_name': prefix + request['stage_attempt_id'],
         'image': request['spark_image'],
-        'command': ['/opt/spark/jobs/source_profile.py', '--request-ref', request_ref,
+        'command': [job_path, '--request-ref', request_ref,
                     '--execution-id', request['execution_id'],
                     '--stage-attempt-id', request['stage_attempt_id']],
     }
+
+
+def load_container_evidence(store: Storage, root: str, identity: dict,
+                            outcome: dict | None = None) -> tuple[dict, bytes]:
+    receipt = json.loads(store.read_bytes(root + '/container.json'))
+    raw = store.read_bytes(root + '/container-result.json')
+    saved = json.loads(raw)
     for document in (receipt, saved):
         if (not isinstance(document, dict)
                 or any(document.get(key) != value for key, value in identity.items())
@@ -96,7 +107,7 @@ def load_container_result(
             or saved.get('container_state') not in {'exited', 'dead'}
             or type(saved.get('exit_code')) is not int):
         raise ValueError('No matching terminal container result')
-    return request, digest, identity, saved, raw
+    return saved, raw
 
 #tạo đầu vào để ghi vào file completion.json
 def _completion_document(

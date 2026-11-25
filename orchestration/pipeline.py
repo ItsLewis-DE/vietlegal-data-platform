@@ -19,7 +19,9 @@ from silver.db import connect_catalog
 from silver.identity import canonical_bytes, make_build_spec
 from silver.lookup import lookup_build
 from orchestration.requests import RequestStore
-from orchestration.spark_adapter import run_profile_container
+from orchestration.spark_adapter import run_lineage_container, run_profile_container
+from silver import lineage_report
+from silver.lineage import settings as lineage_settings
 from silver.jobs.profile import settings as profile_settings
 from silver.profile_errors import BLOCKING_CODES, classify_failure
 from silver.profile_report import (
@@ -29,6 +31,7 @@ from silver.stage_attempts import StageAttemptCatalog
 
 ROOT = Path(os.getenv('RAG_APP_ROOT', Path(__file__).resolve().parents[1]))
 MAX_PROFILE_ATTEMPTS = 3
+MAX_LINEAGE_ATTEMPTS = 3
 
 
 class ProfileRetryRequired(RuntimeError):
@@ -37,6 +40,14 @@ class ProfileRetryRequired(RuntimeError):
 
 class ProfileExecutionFailed(RuntimeError):
     """The build execution has a confirmed terminal profile failure."""
+
+
+class LineageRetryRequired(RuntimeError):
+    """A confirmed temporary lineage failure permits another stage attempt."""
+
+
+class LineageExecutionFailed(RuntimeError):
+    """A confirmed terminal lineage failure ends this build execution."""
 
 
 def storage(role: str, bucket: str) -> Storage:
@@ -170,6 +181,12 @@ def prepare_build(pointer: dict) -> dict:
         'profile_errors': 'silver/profile_errors.py',
         'report_io': 'silver/profile_report.py',
         'entrypoint': 'orchestration/jobs/source_profile.py',
+        'lineage': 'silver/lineage.py',
+        'lineage_job': 'silver/jobs/lineage.py',
+        'lineage_io': 'silver/lineage_report.py',
+        'lineage_entrypoint': 'orchestration/jobs/source_lineage.py',
+        'spark_adapter': 'orchestration/spark_adapter.py',
+        'spark_defaults': 'orchestration/spark/spark-defaults.conf',
         'identity': 'silver/identity.py',
         'catalog': 'silver/builds.py',
         'stage_catalog': 'silver/stage_attempts.py',
@@ -179,7 +196,7 @@ def prepare_build(pointer: dict) -> dict:
     source_files = {name: ROOT / path for name, path in code_paths.items()}
     code = {name: {'path': code_paths[name], 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
             for name, path in source_files.items()}
-    config = profile_settings()
+    config = {**profile_settings(), 'lineage': lineage_settings()}
     dependencies = {name: version(name) for name in ('rag-office', 'boto3', 'psycopg2-binary')}
     dependencies['pyspark'] = '4.1.1'
     spec = make_build_spec(download_result=result, source_plan=source_plan,
@@ -200,6 +217,7 @@ def prepare_build(pointer: dict) -> dict:
     expected = {
         'record_version': 1, 'kind': 'SILVER_BUILD', **asdict(spec),
         'bronze_run_id': context['bronze_run_id'], 'bronze_bucket': bucket,
+        'silver_bucket': os.getenv('MINIO_SILVER_BUCKET', 'silver'),
         'airflow_dag_run_id': context['airflow_dag_run_id'],
         'plan_ref': frozen['plan_ref'], 'plan_sha256': plan_sha256,
         'report_ref': frozen['report_ref'], 'report_sha256': hashlib.sha256(report_raw).hexdigest(),
@@ -425,3 +443,158 @@ def run_source_profile(pointer: dict, environment: dict[str, str]) -> dict:
         f"Profile attempt {failure['attempt_no']}/{MAX_PROFILE_ATTEMPTS} failed: "
         f"{failure['error_code']}; inspect {failure['profile_error_ref']}"
     )
+
+
+def _lineage_build(store: Storage, pointer: dict) -> dict:
+    raw = read_uri(store, pointer['build_request_ref'])
+    build = json.loads(raw)
+    if (hashlib.sha256(raw).hexdigest() != pointer['build_request_sha256']
+            or any(build[key] != pointer[key] for key in ('silver_build_id', 'execution_id'))):
+        raise ValueError('Lineage build request differs from the prepared execution')
+    return build
+
+
+def prepare_lineage_attempt(pointer: dict) -> dict:
+    """Bind a LINEAGE slot only after the exact PROFILE checkpoint is accepted."""
+    _, requests, _ = context_for(pointer)
+    store = requests.store
+    build = _lineage_build(store, pointer)
+    catalog = StageAttemptCatalog(connect_catalog)
+    profile = catalog.get_latest_attempt(build['execution_id'], 'PROFILE')
+    profile_id = pointer['stage_attempt_id']
+    if (profile is None or profile['status'] != 'SUCCEEDED'
+            or str(profile['stage_attempt_id']) != profile_id
+            or profile['checkpoint_ref'] != pointer['profile_completion_ref']
+            or profile['checkpoint_sha256'] != pointer['profile_completion_sha256']
+            or profile['request_ref'] != pointer['profile_request_ref']
+            or profile['request_sha256'] != pointer['profile_request_sha256']):
+        raise ValueError('No matching completed PROFILE attempt for lineage')
+    gate = {
+        **build, 'config': build['config']['lineage'],
+        'build_request_ref': pointer['build_request_ref'],
+        'build_request_sha256': pointer['build_request_sha256'], 'profile_stage_attempt_id': profile_id,
+        **{key: pointer[key] for key in ('profile_request_ref', 'profile_request_sha256',
+                                       'profile_completion_ref', 'profile_completion_sha256')},
+    }
+    lineage_report.verify_profile_gate(store, gate)
+    root = f"silver-lineage/{build['silver_build_id']}/{build['execution_id']}"
+    attempt = catalog.get_or_start_attempt(build['execution_id'], 'LINEAGE',
+                                           max_attempts=MAX_LINEAGE_ATTEMPTS, output_root=store.uri(root))
+    attempt_id = str(attempt['stage_attempt_id'])
+    output_key = root + '/' + attempt_id
+    ref = store.uri(output_key + '/request.json')
+    if (attempt['output_prefix'] != store.uri(output_key) + '/'
+            or (attempt['request_ref'] is not None and attempt['request_ref'] != ref)):
+        raise ValueError('Lineage catalog attempt belongs to a different output/request')
+    expected = {
+        'record_version': 1, 'stage': 'P2-02_SOURCE_LINEAGE',
+        **{key: build[key] for key in ('silver_build_id', 'execution_id', 'snapshot_id', 'input_fingerprint',
+                                      'bronze_run_id', 'bronze_bucket', 'silver_bucket', 'inputs', 'code',
+                                      'dependencies', 'spark_version', 'spark_image')},
+        **{key: gate[key] for key in ('build_request_ref', 'build_request_sha256', 'profile_stage_attempt_id',
+                                     'profile_request_ref', 'profile_request_sha256',
+                                     'profile_completion_ref', 'profile_completion_sha256')},
+        'stage_attempt_id': attempt_id, 'attempt_no': attempt['attempt_no'],
+        'config': build['config']['lineage'], 'output_key': output_key,
+        'data_output_prefix': build['output_prefix'] + f'lineage/{attempt_id}/',
+    }
+    if attempt['status'] != 'SUCCEEDED':
+        requests.get_or_create(output_key + '/request.json', lambda: expected)
+    request, digest = lineage_report.load_request(store, ref)
+    if request != expected:
+        raise ValueError('Persisted lineage request differs from its build/profile/attempt')
+    prepared = {
+        **pointer, 'profile_stage_attempt_id': profile_id, 'profile_attempt_no': profile['attempt_no'],
+        'stage_attempt_id': attempt_id, 'attempt_no': attempt['attempt_no'], 'lineage_status': attempt['status'],
+        'lineage_request_ref': ref, 'lineage_request_sha256': digest, 'spark_image': build['spark_image'],
+    }
+    if attempt['status'] == 'SUCCEEDED':
+        if attempt['request_sha256'] != digest or attempt['request_ref'] != ref:
+            raise ValueError('Completed lineage request differs from the catalog')
+        lineage_report.load_completion(store, prepared, attempt['checkpoint_ref'], attempt['checkpoint_sha256'])
+        return {**prepared, 'lineage_completion_ref': attempt['checkpoint_ref'],
+                'lineage_completion_sha256': attempt['checkpoint_sha256'],
+                'pipeline_status': 'SOURCE_LINEAGE_COMPLETE'}
+    catalog.record_request(attempt_id, request_ref=ref, request_sha256=digest)
+    return {**prepared, 'pipeline_status': 'LINEAGE_REQUEST_READY'}
+
+
+def record_lineage_success(pointer: dict, outcome: dict) -> dict:
+    _, requests, _ = context_for(pointer)
+    artifact = lineage_report.publish_completion(requests.store, pointer, outcome)
+    StageAttemptCatalog(connect_catalog).mark_succeeded(
+        pointer['stage_attempt_id'], checkpoint_ref=artifact['ref'], checkpoint_sha256=artifact['sha256'],
+    )
+    return {**pointer, 'lineage_status': 'SUCCEEDED', 'lineage_completion_ref': artifact['ref'],
+            'lineage_completion_sha256': artifact['sha256'], 'pipeline_status': 'SOURCE_LINEAGE_COMPLETE'}
+
+
+def record_lineage_failure(pointer: dict, outcome: dict) -> dict:
+    _, requests, _ = context_for(pointer)
+    store = requests.store
+    request, digest, identity, result, raw = lineage_report.load_container_result(store, pointer, outcome)
+    if result['container_state'] == 'exited' and result['exit_code'] == 0:
+        raise ValueError('A successful lineage container cannot be marked failed')
+    key = request['output_key'] + '/failure.json'
+    failure_raw = store.read_optional(key)
+    failure = json.loads(failure_raw) if failure_raw is not None else None
+    code = 'SOURCE_LINEAGE_UNKNOWN_ERROR'
+    if failure is not None:
+        if (not isinstance(failure, dict) or failure.get('stage') != 'SOURCE_LINEAGE'
+                or failure.get('status') != 'FAILED' or not isinstance(failure.get('error_code'), str)
+                or not failure['error_code'].strip()
+                or any(failure.get(k) != v for k, v in {
+                    'silver_build_id': request['silver_build_id'], 'execution_id': request['execution_id'],
+                    'stage_attempt_id': request['stage_attempt_id'], 'request_sha256': digest,
+                }.items())):
+            raise ValueError('Lineage failure does not match its attempt')
+        code = failure['error_code']
+    classification = lineage_report.classify_failure(code)
+    artifact = publish(store, request['output_key'] + '/attempt-failure.json', {
+        **identity, 'container_id': result['container_id'], 'container_state': result['container_state'],
+        'exit_code': result['exit_code'], 'container_result_ref': store.uri(request['output_key'] + '/container-result.json'),
+        'container_result_sha256': hashlib.sha256(raw).hexdigest(),
+        'job_failure_ref': store.uri(key) if failure is not None else None,
+        'job_failure_sha256': hashlib.sha256(failure_raw).hexdigest() if failure_raw is not None else None,
+        'job_failure': failure, **classification,
+    })
+    StageAttemptCatalog(connect_catalog).mark_failed(pointer['stage_attempt_id'], error_code=code,
+                                                    error_ref=artifact['ref'], retryable=classification['retryable'])
+    return {**pointer, 'lineage_status': 'FAILED', 'lineage_error_ref': artifact['ref'], **classification,
+            'pipeline_status': 'SOURCE_LINEAGE_FAILED'}
+
+
+def _fail_lineage_execution(attempt: dict) -> None:
+    if (attempt['status'] != 'FAILED'
+            or (attempt['retryable'] and attempt['attempt_no'] < MAX_LINEAGE_ATTEMPTS)):
+        raise InvalidTransition('Lineage failure does not terminate the execution')
+    code = 'SOURCE_LINEAGE_ATTEMPT_BUDGET_EXHAUSTED' if attempt['retryable'] else attempt['error_code']
+    BuildCatalog(connect_catalog).fail(str(attempt['execution_id']), error_code=code, error_ref=attempt['error_ref'])
+    raise LineageExecutionFailed(f"{code}; inspect {attempt['error_ref']}")
+
+
+def run_source_lineage(pointer: dict, environment: dict[str, str]) -> dict:
+    """Retry only LINEAGE; never allocate a new PROFILE or build execution."""
+    _, requests, _ = context_for(pointer)
+    build = _lineage_build(requests.store, pointer)
+    previous = StageAttemptCatalog(connect_catalog).get_latest_attempt(build['execution_id'], 'LINEAGE')
+    if previous is not None:
+        prefix = requests.store.uri(f"silver-lineage/{build['silver_build_id']}/{build['execution_id']}/"
+                                    f"{previous['stage_attempt_id']}") + '/'
+        if previous['output_prefix'] != prefix:
+            raise ValueError('Lineage attempt belongs to another output prefix')
+        if previous['status'] == 'FAILED' and (not previous['retryable'] or previous['attempt_no'] >= MAX_LINEAGE_ATTEMPTS):
+            _fail_lineage_execution(previous)
+    prepared = prepare_lineage_attempt(pointer)
+    if prepared['lineage_status'] == 'SUCCEEDED':
+        return prepared
+    outcome = run_lineage_container(prepared, requests.store, environment)
+    if outcome['container_state'] == 'exited' and outcome['exit_code'] == 0:
+        return record_lineage_success(prepared, outcome)
+    failure = record_lineage_failure(prepared, outcome)
+    if not failure['retryable'] or failure['attempt_no'] >= MAX_LINEAGE_ATTEMPTS:
+        _fail_lineage_execution({'status': 'FAILED', 'execution_id': failure['execution_id'],
+                                'attempt_no': failure['attempt_no'], 'retryable': failure['retryable'],
+                                'error_code': failure['error_code'], 'error_ref': failure['lineage_error_ref']})
+    raise LineageRetryRequired(f"Lineage attempt {failure['attempt_no']}/{MAX_LINEAGE_ATTEMPTS} failed: "
+                               f"{failure['error_code']}; inspect {failure['lineage_error_ref']}")
