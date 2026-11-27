@@ -32,6 +32,17 @@ def run_lineage_container(pointer: dict, store: Storage, environment: dict[str, 
     )
 
 
+def run_normalize_container(pointer: dict, store: Storage, environment: dict[str, str], *, client_factory=None,
+                            timeout=7200, poll_interval=2, clock=time.monotonic, sleep=time.sleep) -> dict:
+    from silver.normalize_report import CONTAINER_PREFIX, JOB_PATH, load_request as load_normalize_request
+
+    return _run_stage_container(
+        pointer, store, environment, request_loader=load_normalize_request, request_field='normalize_request_ref',
+        job_path=JOB_PATH, prefix=CONTAINER_PREFIX, stage_label='normalize-metadata',
+        client_factory=client_factory, timeout=timeout, poll_interval=poll_interval, clock=clock, sleep=sleep,
+    )
+
+
 def _run_stage_container(
     pointer: dict, store: Storage, environment: dict[str, str], *,
     request_loader: Callable, request_field: str, job_path: str, prefix: str, stage_label: str,

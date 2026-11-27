@@ -3,12 +3,23 @@ import os
 
 from airflow.sdk import DAG, task, get_current_context
 
+
+def _spark_environment() -> dict[str, str]:
+    return {
+        'AWS_ACCESS_KEY_ID': os.environ['MINIO_SILVER_ACCESS_KEY'],
+        'AWS_SECRET_ACCESS_KEY': os.environ['MINIO_SILVER_SECRET_KEY'],
+        'AWS_DEFAULT_REGION': os.getenv('MINIO_REGION', 'us-east-1'),
+        'MINIO_ENDPOINT': os.environ['MINIO_ENDPOINT'],
+        'MINIO_OPS_BUCKET': os.getenv('MINIO_OPS_BUCKET', 'ops'),
+    }
+
+
 with DAG(
     dag_id='bronze_to_silver', start_date=datetime(2026, 1, 1, tzinfo=timezone.utc),
     schedule=None, catchup=False, max_active_runs=1,
     default_args={'retries': 2, 'retry_delay': timedelta(seconds=30)},
     tags=['bronze', 'silver', 'source-profile'],
-    doc_md='Bronze → Silver build preparation → source profile → source lineage. '
+    doc_md='Bronze → Silver build preparation → source profile → source lineage → normalize metadata. '
            'Each source stage retries independently; the execution stays RUNNING for later Silver stages.',
 ) as dag:
     @task
@@ -46,15 +57,8 @@ with DAG(
         from airflow.exceptions import AirflowFailException
         from orchestration.pipeline import ProfileExecutionFailed, run_source_profile
 
-        environment = {
-            'AWS_ACCESS_KEY_ID': os.environ['MINIO_SILVER_ACCESS_KEY'],
-            'AWS_SECRET_ACCESS_KEY': os.environ['MINIO_SILVER_SECRET_KEY'],
-            'AWS_DEFAULT_REGION': os.getenv('MINIO_REGION', 'us-east-1'),
-            'MINIO_ENDPOINT': os.environ['MINIO_ENDPOINT'],
-            'MINIO_OPS_BUCKET': os.getenv('MINIO_OPS_BUCKET', 'ops'),
-        }
         try:
-            return run_source_profile(pointer, environment)
+            return run_source_profile(pointer, _spark_environment())
         except ProfileExecutionFailed as error:
             # Only a confirmed terminal profile failure suppresses Airflow retry.
             raise AirflowFailException(str(error)) from None
@@ -65,17 +69,21 @@ with DAG(
         from airflow.exceptions import AirflowFailException
         from orchestration.pipeline import LineageExecutionFailed, run_source_lineage
 
-        environment = {
-            'AWS_ACCESS_KEY_ID': os.environ['MINIO_SILVER_ACCESS_KEY'],
-            'AWS_SECRET_ACCESS_KEY': os.environ['MINIO_SILVER_SECRET_KEY'],
-            'AWS_DEFAULT_REGION': os.getenv('MINIO_REGION', 'us-east-1'),
-            'MINIO_ENDPOINT': os.environ['MINIO_ENDPOINT'],
-            'MINIO_OPS_BUCKET': os.getenv('MINIO_OPS_BUCKET', 'ops'),
-        }
         try:
-            return run_source_lineage(pointer, environment)
+            return run_source_lineage(pointer, _spark_environment())
         except LineageExecutionFailed as error:
             raise AirflowFailException(str(error)) from None
 
+    @task(retries=2, retry_delay=timedelta(seconds=30),
+          execution_timeout=timedelta(hours=2, minutes=10), max_active_tis_per_dag=1)
+    def normalize_metadata(pointer):
+        from airflow.exceptions import AirflowFailException
+        from orchestration.pipeline import NormalizeExecutionFailed, run_normalize_metadata
+
+        try:
+            return run_normalize_metadata(pointer, _spark_environment())
+        except NormalizeExecutionFailed as error:
+            raise AirflowFailException(str(error)) from None
+
     prepared = prepare_silver(download_ingestion(plan_ingestion(pin_source(prepare()))))
-    source_lineage(source_profile(prepared))
+    normalize_metadata(source_lineage(source_profile(prepared)))

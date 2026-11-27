@@ -83,7 +83,7 @@ def row_hash_expression(df: DataFrame) -> Column:
     """
     from pyspark.sql import functions as F
     columns = source_columns(df)
-    types = {field.name: field.dataType for field in df.schema.fields}
+    types = {field.name: field.dataType.simpleString() for field in df.schema.fields}
     schema = [{'name': name, 'type': types[name]} for name in columns]
     payload = F.struct(*[F.col('`' + name.replace('`', '``') + '`').alias(name) for name in columns])
     document = F.struct(F.lit(ROW_HASH_VERSION).alias('algorithm'),
