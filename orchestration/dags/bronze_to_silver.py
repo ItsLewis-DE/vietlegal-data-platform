@@ -19,7 +19,7 @@ with DAG(
     schedule=None, catchup=False, max_active_runs=1,
     default_args={'retries': 2, 'retry_delay': timedelta(seconds=30)},
     tags=['bronze', 'silver', 'source-profile'],
-    doc_md='Bronze → Silver build preparation → source profile → source lineage → normalize metadata. '
+    doc_md='Bronze → Silver build preparation → source profile → source lineage → normalize metadata → reconcile documents. '
            'Each source stage retries independently; the execution stays RUNNING for later Silver stages.',
 ) as dag:
     @task
@@ -85,5 +85,16 @@ with DAG(
         except NormalizeExecutionFailed as error:
             raise AirflowFailException(str(error)) from None
 
+    @task(retries=2, retry_delay=timedelta(seconds=30),
+          execution_timeout=timedelta(hours=2, minutes=10), max_active_tis_per_dag=1)
+    def reconcile_documents(pointer):
+        from airflow.exceptions import AirflowFailException
+        from orchestration.pipeline import ReconcileExecutionFailed, run_reconcile_documents
+
+        try:
+            return run_reconcile_documents(pointer, _spark_environment())
+        except ReconcileExecutionFailed as error:
+            raise AirflowFailException(str(error)) from None
+
     prepared = prepare_silver(download_ingestion(plan_ingestion(pin_source(prepare()))))
-    normalize_metadata(source_lineage(source_profile(prepared)))
+    reconcile_documents(normalize_metadata(source_lineage(source_profile(prepared))))

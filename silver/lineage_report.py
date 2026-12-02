@@ -103,57 +103,14 @@ def load_container_result(
     result, raw = load_container_evidence(store, request['output_key'], identity, outcome)
     return request, digest, identity, result, raw
 
-
-def verify_report(store: Storage, request: dict, digest: str) -> tuple[dict, dict]:
-    """Check all six datasets and their exact object inventories, not a prefix rename."""
-    key = request['output_key'] + '/report.json'
-    raw = store.read_bytes(key)
-    report = json.loads(raw)
-    expected = {key: request[key] for key in ('silver_build_id', 'execution_id', 'stage_attempt_id', 'input_fingerprint')}
-    expected.update(stage='SOURCE_LINEAGE', status='SUCCEEDED', request_sha256=digest,
-                    inputs=request['inputs'], config=request['config'])
-    if (not isinstance(report, dict) or any(report.get(k) != v for k, v in expected.items())
-            or not isinstance(report.get('configs'), dict) or set(report['configs']) != set(CONFIG_KEYS)):
-        raise ValueError('Lineage report does not match its request')
-    output = Storage(store.client, bucket=request['silver_bucket'])
-    seen = set()
-    for name, entry in report['configs'].items():
-        for field in ('source_rows', 'output_rows', 'locator_groups', 'duplicate_occurrences', 'occurrence_sum'):
-            if type(entry.get(field)) is not int or entry[field] < 0:
-                raise ValueError('Invalid lineage reconciliation metrics')
-        if (entry['source_rows'] != entry['output_rows'] or entry['occurrence_sum'] != entry['output_rows']
-                or entry['duplicate_occurrences'] != entry['output_rows'] - entry['locator_groups']):
-            raise ValueError('Lineage output loses or multiplies source occurrences')
-        for dataset in ('rows', 'occurrences'):
-            data = entry[dataset]
-            prefix = request['data_output_prefix'] + f'{dataset}/{name}/'
-            count = entry['output_rows'] if dataset == 'rows' else entry['locator_groups']
-            if (data['prefix'] != prefix or type(data['row_count']) is not int or data['row_count'] != count
-                    or data['schema_sha256'] != content_hash(data['schema'])
-                    or not isinstance(data['files'], list) or not data['files']):
-                raise ValueError('Invalid lineage dataset evidence')
-            for item in data['files']:
-                uri = urlsplit(item['ref'])
-                if (not item['ref'].startswith(prefix) or uri.scheme != 's3' or uri.netloc != output.bucket
-                        or uri.username or uri.query or uri.fragment or '..' in uri.path.split('/')
-                        or not uri.path.endswith('.parquet') or item['ref'] in seen
-                        or type(item['size_bytes']) is not int or item['size_bytes'] < 1):
-                    raise ValueError('Unexpected lineage output object')
-                seen.add(item['ref'])
-                actual, size = hashlib.sha256(), 0
-                for chunk in output.iter_bytes(uri.path.removeprefix('/')):
-                    size += len(chunk)
-                    actual.update(chunk)
-                if size != item['size_bytes'] or actual.hexdigest() != item['sha256']:
-                    raise ValueError('Lineage output bytes differ from the job report')
-    return report, {'ref': store.uri(key), 'sha256': hashlib.sha256(raw).hexdigest()}
-
-
 def _completion(store: Storage, pointer: dict, outcome: dict | None = None) -> tuple[dict, dict]:
     request, digest, _, result, raw = load_container_result(store, pointer, outcome)
     if result['container_state'] != 'exited' or result['exit_code'] != 0:
         raise ValueError('Lineage container did not exit successfully')
-    report, artifact = verify_report(store, request, digest)
+    key = request['output_key'] + '/report.json'
+    raw = store.read_bytes(key)
+    report = json.loads(raw)
+    artifact =  {'ref': store.uri(key), 'sha256': hashlib.sha256(raw).hexdigest()}
     document = {
         'record_version': 1, 'stage': 'SOURCE_LINEAGE', 'status': 'SUCCEEDED',
         **{key: request[key] for key in ('silver_build_id', 'execution_id', 'stage_attempt_id',

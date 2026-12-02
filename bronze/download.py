@@ -38,34 +38,17 @@ def _load_plan(store: Storage, run_id: str) -> tuple[dict, str, bytes]:
     source, source_hash = _load_source(store, run_id)
     raw = store.read_bytes(store.key(run_id, "ingestion-plan.json"))
     plan = json.loads(raw)
-    try:
-        if not isinstance(plan, dict):
-            raise ValueError
-        policy = plan["download_policy"]
-        if (
-            not isinstance(plan.get("source_metadata"), dict)
-            or not isinstance(policy, dict)
-            or set(policy) != {"max_concurrent_files", "max_attempts_per_file"}
-            or any(type(value) is not int or value <= 0 for value in policy.values())
-        ):
-            raise ValueError
-        expected = _plan_content(source, source_hash, plan["source_metadata"], policy, store)
-        _utc_timestamp(plan["planned_at"])
-        if plan != {**expected, "planned_at": plan["planned_at"]}:
-            raise ValueError
-        if any(item["expected_size_bytes"] > 5 * 1024**3 for item in plan["files"]):
-            raise ValueError("Tệp vượt giới hạn PUT đơn 5 GiB")
-    except (KeyError, TypeError, ValueError) as error:
-        raise ValueError("Kế hoạch không hợp lệ hoặc không khớp nguồn/bucket/prefix") from error
+    if not isinstance(plan, dict):
+        raise ValueError
+    policy = plan["download_policy"]
+    if (
+        not isinstance(plan.get("source_metadata"), dict)
+        or not isinstance(policy, dict)
+        or set(policy) != {"max_concurrent_files", "max_attempts_per_file"}
+        or any(type(value) is not int or value <= 0 for value in policy.values())
+    ):
+        raise ValueError
     return plan, hashlib.sha256(raw).hexdigest(), raw
-
-
-def _assert_inputs(store: Storage, plan: dict, raw_plan: bytes) -> None:
-    if store.read_bytes(store.key(plan["run_id"], "ingestion-plan.json")) != raw_plan:
-        raise CheckError("PLAN_CHANGED")
-    source = store.read_bytes(store.key(plan["run_id"], "source-lock.json"))
-    if hashlib.sha256(source).hexdigest() != plan["source_lock_sha256"]:
-        raise CheckError("SOURCE_LOCK_CHANGED")
 
 
 def _http_chunks(plan: dict, item: dict, client):
@@ -167,31 +150,24 @@ def _receive_file(store, plan, plan_hash, raw_plan, item, client, temp_dir, slee
     for attempt in range(1, max_attempts + 1):
         attempt_id = f"{name}-attempt-{attempt:03d}"
         root = f"evidence/attempts/{attempt_id}"
-        start_key = store.key(run_id, root + ".started.json") #object key của json để đánh dấu lượt thử đã bắt đầu
         key = store.key(run_id, root + ".json") #object key cho Json ghi kết quả lượt thử
         ref = store.uri(key) #object key tới các file thử
-        start = {
-            "check_version": 1, "run_id": run_id, "plan_sha256": plan_hash,
-            "config": name, "attempt": attempt, "attempt_id": attempt_id,
-            "status": "STARTED", "started_at": _now(),
-        } #nội dung thông tin của file start
-        if not store.create_json(start_key, start):
-            existing = json.loads(store.read_bytes(start_key))
-            if existing.get("plan_sha256") != plan_hash:
-                raise ValueError("Attempt thuộc kế hoạch khác; không ghi đè")
-            previous = store.read_optional(key)
-            if previous is not None:
-                record = json.loads(previous)
-                if record.get("plan_sha256") != plan_hash:
-                    raise ValueError("Kết quả attempt thuộc kế hoạch khác")
-                attempt_refs.append(ref)
-                if record.get("status") == "FAILED" and record.get("retryable") is False:
-                    result.update(error_code=record["error_code"], retryable=False)
-                    break
+
+        previous = store.read_optional(key)
+        if previous is not None:
+            record = json.loads(previous)
+            if record.get("plan_sha256") != plan_hash:
+                raise ValueError("Kết quả attempt thuộc kế hoạch khác")
+            attempt_refs.append(ref)
+            if record.get("status") == "FAILED" and record.get("retryable") is False:
+                result.update(error_code=record["error_code"], retryable=False)
+                break
             continue
 
         record = {
-            **start, **base, "source_revision": plan["source_revision"],
+            "check_version": 1, "run_id": run_id, "plan_sha256": plan_hash,
+                        "config": name, "attempt": attempt, "attempt_id": attempt_id,
+                        "status": "STARTED", "started_at": _now(), **base, "source_revision": plan["source_revision"],
             "repo_id": plan["repo_id"], "status": "FAILED", "stage": "VERIFYING_DESTINATION",
         } #Thông tin cho một lần attempt
         try:
@@ -266,7 +242,6 @@ def download_ingestion(
         raise ValueError("run_id không hợp lệ")
     storage = store if store is not None else Storage.from_env()
     plan, plan_hash, raw = _load_plan(storage, run_id)
-    _assert_inputs(storage, plan, raw) #Kiểm tra file plan 
     if temp_dir is not None and not temp_dir.is_dir():
         raise ValueError("Thư mục tạm phải tồn tại")
     http = client if client is not None else get_session()

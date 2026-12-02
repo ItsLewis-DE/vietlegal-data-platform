@@ -47,13 +47,13 @@ def _is_hash(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
 
 
-def _check_dataset(dataset: dict, prefix: str) -> None:
+def check_dataset(dataset: dict, prefix: str) -> None:
     if (not isinstance(dataset, dict) or dataset.get('prefix') != prefix
             or type(dataset.get('row_count')) is not int or dataset['row_count'] < 0
             or not isinstance(dataset.get('schema'), dict)
             or dataset.get('schema_sha256') != content_hash(dataset['schema'])
             or not isinstance(dataset.get('files'), list) or not dataset['files']):
-        raise ValueError('Invalid metadata dataset evidence')
+        raise ValueError('Invalid Parquet dataset evidence')
     seen = set()
     for item in dataset['files']:
         ref = item['ref']
@@ -63,7 +63,7 @@ def _check_dataset(dataset: dict, prefix: str) -> None:
                 or parts.query or parts.fragment or ref in seen
                 or type(item.get('size_bytes')) is not int or item['size_bytes'] < 1
                 or not _is_hash(item.get('sha256'))):
-            raise ValueError('Unexpected metadata Parquet object')
+            raise ValueError('Unexpected Parquet object')
         seen.add(ref)
 
 
@@ -98,7 +98,7 @@ def load_metadata_input(store: Storage, request: dict) -> dict:
     if hashlib.sha256(raw).hexdigest() != request['lineage_completion_sha256'] or not matching(checkpoint, expected):
         raise ValueError('Lineage checkpoint differs from the prepared execution')
     dataset = checkpoint['outputs']['metadata']['rows']
-    _check_dataset(dataset, f"s3://{request['silver_bucket']}/builds/{build_id}/executions/{execution_id}/"
+    check_dataset(dataset, f"s3://{request['silver_bucket']}/builds/{build_id}/executions/{execution_id}/"
                             f'lineage/{lineage_id}/rows/metadata/')
     return dataset
 
@@ -126,7 +126,7 @@ def load_request(store: Storage, ref: str) -> tuple[dict, str]:
             or not isinstance(bucket, str) or not re.fullmatch(r'[a-z0-9][a-z0-9.-]+', bucket)
             or bucket == store.bucket or request['data_output_prefix'] != f'{prefix}normalize-metadata/{attempt_id}/'):
         raise ValueError('Unexpected normalize output location')
-    _check_dataset(request['metadata_input'], f"{prefix}lineage/{request['lineage_stage_attempt_id']}/rows/metadata/")
+    check_dataset(request['metadata_input'], f"{prefix}lineage/{request['lineage_stage_attempt_id']}/rows/metadata/")
     return request, hashlib.sha256(raw).hexdigest()
 
 
@@ -169,7 +169,7 @@ def publish_completion(store: Storage, pointer: dict, outcome: dict) -> dict[str
         raise ValueError('Normalize report differs from the request')
     count = request['metadata_input']['row_count']
     rows = report['rows']
-    _check_dataset(rows, request['data_output_prefix'] + 'rows/')
+    check_dataset(rows, request['data_output_prefix'] + 'rows/')
     if (type(report.get('source_rows')) is not int or report['source_rows'] != count or rows['row_count'] != count
             or not _counts_match(report['id_status_counts'], ID_STATUSES, count)
             or set(report['date_status_counts']) != set(DATE_COLUMNS)
