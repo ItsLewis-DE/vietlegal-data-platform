@@ -25,7 +25,7 @@ CODE_PATHS = {
     'reconcile_io': 'silver/reconcile_report.py',
     'reconcile_entrypoint': 'orchestration/jobs/reconcile_documents.py',
 }
-STAGE = 'reconcile-documents'
+STAGE = 'RECONCILE_DOCUMENTS'
 UNKNOWN_ERROR = f'{STAGE}_UNKNOWN_ERROR'
 TEMPORARY_IO_ERROR = f'{STAGE}_TEMPORARY_IO_ERROR'
 _RETRYABLE = {TEMPORARY_IO_ERROR, *(f"{STAGE}_{code.removeprefix('PROFILE_')}" for code in RETRYABLE_CODES)}
@@ -47,6 +47,10 @@ def classify_exception(error: Exception) -> dict:
         return classify_failure(error.error_code)
     code = classify_profile_exception(error)['error_code']
     return classify_failure(f"{STAGE}_{code.removeprefix('PROFILE_')}" if code in RETRYABLE_CODES else UNKNOWN_ERROR)
+
+
+def output_root(silver_build_id: str, execution_id: str) -> str:
+    return f'silver-{STAGE_LABEL}/{silver_build_id}/{execution_id}'
 
 
 def _data_root(request: dict) -> str:
@@ -114,6 +118,10 @@ def load_request(store: Storage, ref: str) -> tuple[dict, str]:
             or any(not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}', value) is None for value in digests)):
         raise ValueError('Invalid reconcile UUID or hash')
     bucket = request['silver_bucket']
+    root = output_root(request['silver_build_id'], request['execution_id'])
+    attempt_key = f"{root}/{request['stage_attempt_id']}"
+    if request.get('output_key') != attempt_key or ref != store.uri(attempt_key + '/request.json'):
+        raise ValueError('Unexpected reconcile request location')
     if (not isinstance(bucket, str) or re.fullmatch(r'[a-z0-9][a-z0-9.-]+', bucket) is None or bucket == store.bucket
             or request['data_output_prefix'] != f"{_data_root(request)}{STAGE_LABEL}/{request['stage_attempt_id']}/"):
         raise ValueError('Unexpected reconcile output location')

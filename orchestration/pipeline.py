@@ -773,8 +773,8 @@ def run_reconcile_documents(pointer: dict, environment: dict[str, str]) -> dict:
     store = requests.store
     build = _lineage_build(store, pointer)
     catalog = StageAttemptCatalog(connect_catalog)
-    root = f"silver-reconcile-documents/{request['silver_build_id']}/{request['execution_id']}"
-    previous = catalog.get_latest_attempt(build['execution_id'],"RECONCILE_DOCUMENTS")
+    root = reconcile_report.output_root(build['silver_build_id'], build['execution_id'])
+    previous = catalog.get_latest_attempt(build['execution_id'], reconcile_report.STAGE)
     if previous is not None and _reconcile_is_terminal(previous):
         if previous['output_prefix'] != store.uri(f"{root}/{previous['stage_attempt_id']}/"):
             raise ValueError('Terminal reconcile attempt belongs to a different output location')

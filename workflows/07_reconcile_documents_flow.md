@@ -11,15 +11,9 @@
   - **JSON trong `ops`** · `request.json` lưu yêu cầu chạy. `container.json` và `container-result.json` lưu định danh và kết quả Docker. `report.json` lưu thống kê và danh sách Parquet. `completion.json` lưu checkpoint sau khi xác minh. Nhánh lỗi có thể ghi `failure.json` từ Spark và `attempt-failure.json` từ Airflow. Đường dẫn mặc định là `s3://ops/silver-reconcile-documents/<silver_build_id>/<execution_id>/<reconcile_attempt_id>/`. [Hồ sơ Spark](../orchestration/jobs/reconcile_documents.py#L54) · [Ghi checkpoint](../silver/reconcile_report.py#L154)
   - **Khi task thành công** · Catalog ghi lượt RECONCILE là `SUCCEEDED`. Task trả pointer cuối của DAG với `pipeline_status = RECONCILE_DOCUMENTS_COMPLETE`. Nhánh này chỉ cập nhật lượt RECONCILE. Build và execution tiếp tục mang trạng thái `RUNNING` trong luồng hiện tại. [Ghi trạng thái và trả pointer](../orchestration/pipeline.py#L823)
 
-### Trạng thái code hiện tại
+### Xác minh đường dẫn request
 
-Các phần dưới mô tả luồng mà các nhánh trong code triển khai. Có hai tham chiếu chặn lần chạy từ đầu và một điểm lệch ở nhánh phục hồi lỗi.
-
-| Vị trí | Hiện trạng |
-| --- | --- |
-| [run_reconcile_documents()](../orchestration/pipeline.py#L776) | Dòng tạo `root` đọc biến cục bộ `request` trước khi gán. Python ném `UnboundLocalError` tại đó, trước khi task tra cứu hoặc cấp lượt RECONCILE. |
-| [load_request()](../silver/reconcile_report.py#L117) | Hàm gọi `output_key(request)` để dựng prefix. Module hiện thiếu định nghĩa hoặc import cho hàm này, nên khi chạy tới đó sẽ ném `NameError`. |
-| [Tra cứu và cấp lượt RECONCILE](../orchestration/pipeline.py#L777) | Tra cứu lỗi cuối dùng stage `RECONCILE_DOCUMENTS` còn lúc cấp lượt dùng `reconcile_report.STAGE` có giá trị `reconcile-documents`. Catalog lọc theo tên stage chính xác, nên nhánh phục hồi lỗi cuối có thể bỏ qua lượt đã ghi. [Giá trị STAGE](../silver/reconcile_report.py#L28) · [Truy vấn catalog](../silver/stage_attempts.py#L32) |
+Pipeline dùng ID từ build đã xác minh để dựng đường dẫn gốc và dùng stage `RECONCILE_DOCUMENTS` khi tra hoặc cấp lượt. Khi đọc request, `load_request()` dựng lại đường dẫn từ ID build, execution và attempt. Cả `output_key` trong JSON và URI đã dùng để đọc `request.json` phải khớp đường dẫn này. [Tạo đường dẫn](../orchestration/pipeline.py#L776) · [Kiểm tra đường dẫn](../silver/reconcile_report.py#L121)
 
 ### Pointer cuối của task
 
@@ -110,10 +104,8 @@ Các tên file dưới đây nối vào đường dẫn `ops` trong mục Output
 ```mermaid
 flowchart TD
     A["reconcile_documents nhận pointer từ NORMALIZE"] --> B["Đọc build request và xét lượt RECONCILE trước"]
-    B -.->|Code hiện tại| X["UnboundLocalError khi dựng root"]
     B --> C["Đối chiếu hai lượt NORMALIZE và LINEAGE trong catalog"]
     C --> D["Đọc hai checkpoint, chọn bốn bộ Parquet và chuẩn bị request"]
-    D -.->|Code hiện tại nếu tới đây| Y["NameError khi load_request gọi output_key"]
     D --> E{"Lượt RECONCILE đã SUCCEEDED?"}
     E -->|Có| F["Xác minh checkpoint đã lưu"]
     E -->|Chưa| G["Gắn request vào catalog, chạy hoặc theo dõi container"]
@@ -205,5 +197,5 @@ flowchart TD
 ```
 
 - **Retry** · Airflow cho tối đa hai lần retry sau lần chạy đầu. Catalog cho tối đa ba lượt RECONCILE trong cùng execution. Lượt còn `RUNNING` giữ cùng UUID và có thể đọc lại kết quả Docker đã lưu. Lượt `FAILED` có thể retry được cấp UUID mới nếu còn lượt. [Cấu hình Airflow](../orchestration/dags/bronze_to_silver.py#L88) · [Chọn lượt](../silver/stage_attempts.py#L44)
-- **Mã lỗi tạm thời** · `reconcile-documents_IO_TIMEOUT`, `reconcile-documents_CONNECTION_ERROR`, `reconcile-documents_STORAGE_THROTTLED`, `reconcile-documents_STORAGE_UNAVAILABLE`, `reconcile-documents_TEMPORARY_IO_ERROR`. Job dùng exit code `75` khi đọc request gặp lỗi retryable, hoặc khi cả lỗi gốc và lỗi ghi file lỗi đều retryable. Airflow dùng mã I/O tạm thời theo exit code này khi thiếu `failure.json`. [Phân loại](../silver/reconcile_report.py#L28) · [Trả mã thoát](../orchestration/jobs/reconcile_documents.py#L23) · [Đọc kết quả lỗi](../orchestration/pipeline.py#L644)
+- **Mã lỗi tạm thời** · `RECONCILE_DOCUMENTS_IO_TIMEOUT`, `RECONCILE_DOCUMENTS_CONNECTION_ERROR`, `RECONCILE_DOCUMENTS_STORAGE_THROTTLED`, `RECONCILE_DOCUMENTS_STORAGE_UNAVAILABLE`, `RECONCILE_DOCUMENTS_TEMPORARY_IO_ERROR`. Job dùng exit code `75` khi đọc request gặp lỗi retryable, hoặc khi cả lỗi gốc và lỗi ghi file lỗi đều retryable. Airflow dùng mã I/O tạm thời theo exit code này khi thiếu `failure.json`. [Phân loại](../silver/reconcile_report.py#L28) · [Trả mã thoát](../orchestration/jobs/reconcile_documents.py#L23) · [Đọc kết quả lỗi](../orchestration/pipeline.py#L644)
 - **Lỗi cuối của execution** · Lỗi Spark đã xác nhận như schema lệch, locator sai hoặc số lần xuất hiện lệch làm execution và build chuyển sang `FAILED`. Lượt thứ ba thất bại với lỗi retryable dùng mã `RECONCILE_DOCUMENTS_ATTEMPT_BUDGET_EXHAUSTED`. [Kiểm tra dữ liệu](../silver/checks.py#L18) · [Kết thúc execution](../orchestration/pipeline.py#L759)
