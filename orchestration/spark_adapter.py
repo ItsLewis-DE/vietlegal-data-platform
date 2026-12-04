@@ -54,6 +54,16 @@ def run_reconcile_container(pointer: dict, store: Storage, environment: dict[str
     )
 
 
+def run_relationships_container(pointer: dict, store: Storage, environment: dict[str, str]) -> dict:
+    from silver.relationship_report import CONTAINER_PREFIX, JOB_PATH, STAGE_LABEL, load_request as load_edges_request
+
+    return _run_stage_container(
+        pointer, store, environment, request_loader=load_edges_request, request_field='relationships_request_ref',
+        job_path=JOB_PATH, prefix=CONTAINER_PREFIX, stage_label=STAGE_LABEL,
+        client_factory=None, timeout=7200, poll_interval=2, clock=time.monotonic, sleep=time.sleep,
+    )
+
+
 def _run_stage_container(
     pointer: dict, store: Storage, environment: dict[str, str], *,
     request_loader: Callable, request_field: str, job_path: str, prefix: str, stage_label: str,

@@ -19,7 +19,8 @@ with DAG(
     schedule=None, catchup=False, max_active_runs=1,
     default_args={'retries': 2, 'retry_delay': timedelta(seconds=30)},
     tags=['bronze', 'silver', 'source-profile'],
-    doc_md='Bronze → Silver build preparation → source profile → source lineage → normalize metadata → reconcile documents. '
+    doc_md='Bronze → Silver build preparation → source profile → source lineage → normalize metadata → '
+           'reconcile documents → resolve relationships. '
            'Each source stage retries independently; the execution stays RUNNING for later Silver stages.',
 ) as dag:
     @task
@@ -96,5 +97,17 @@ with DAG(
         except ReconcileExecutionFailed as error:
             raise AirflowFailException(str(error)) from None
 
+    @task(retries=2, retry_delay=timedelta(seconds=30),
+          execution_timeout=timedelta(hours=2, minutes=10), max_active_tis_per_dag=1)
+    def resolve_relationships(pointer):
+        from airflow.exceptions import AirflowFailException
+        from orchestration.pipeline import RelationshipExecutionFailed, run_resolve_relationships
+
+        try:
+            return run_resolve_relationships(pointer, _spark_environment())
+        except RelationshipExecutionFailed as error:
+            raise AirflowFailException(str(error)) from None
+
     prepared = prepare_silver(download_ingestion(plan_ingestion(pin_source(prepare()))))
-    reconcile_documents(normalize_metadata(source_lineage(source_profile(prepared))))
+    reconciled = reconcile_documents(normalize_metadata(source_lineage(source_profile(prepared))))
+    resolve_relationships(reconciled)

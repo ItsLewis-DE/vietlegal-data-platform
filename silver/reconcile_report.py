@@ -70,7 +70,7 @@ def _input_prefixes(request: dict) -> dict[str, str]:
     }
 
 
-def _read_checkpoint(store: Storage, request: dict, name: str, prefix: str, stage: str) -> dict:
+def read_checkpoint(store: Storage, request: dict, name: str, prefix: str, stage: str) -> dict:
     upstream = request['upstream'][name]
     root = f"{prefix}/{request['silver_build_id']}/{request['execution_id']}/{upstream['stage_attempt_id']}"
     if upstream['checkpoint_ref'] != store.uri(root + '/completion.json'):
@@ -88,8 +88,8 @@ def _read_checkpoint(store: Storage, request: dict, name: str, prefix: str, stag
 
 
 def load_inputs(store: Storage, request: dict) -> dict:
-    normalize = _read_checkpoint(store, request, 'normalize', 'silver-normalize-metadata', NORMALIZE_STAGE)
-    lineage = _read_checkpoint(store, request, 'lineage', 'silver-lineage', 'SOURCE_LINEAGE')
+    normalize = read_checkpoint(store, request, 'normalize', 'silver-normalize-metadata', NORMALIZE_STAGE)
+    lineage = read_checkpoint(store, request, 'lineage', 'silver-lineage', 'SOURCE_LINEAGE')
     inputs = {
         'metadata': normalize['outputs']['metadata']['rows'],
         'content': lineage['outputs']['content']['rows'],

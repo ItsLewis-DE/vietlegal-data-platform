@@ -21,8 +21,9 @@ from silver.lookup import lookup_build
 from orchestration.requests import RequestStore
 from orchestration.spark_adapter import (
     run_lineage_container, run_normalize_container, run_profile_container, run_reconcile_container,
+    run_relationships_container,
 )
-from silver import lineage_report, normalize_report, reconcile_report
+from silver import lineage_report, normalize_report, reconcile_report, relationship_report
 from silver.lineage import settings as lineage_settings
 from silver.jobs.profile import settings as profile_settings
 from silver.normalize import REQUEST_STAGE as NORMALIZE_REQUEST_STAGE, STAGE as NORMALIZE_STAGE
@@ -38,6 +39,7 @@ MAX_PROFILE_ATTEMPTS = 3
 MAX_LINEAGE_ATTEMPTS = 3
 MAX_NORMALIZE_ATTEMPTS = 3
 MAX_RECONCILE_ATTEMPTS = 3
+MAX_RELATIONSHIP_ATTEMPTS = 3
 
 
 class ProfileRetryRequired(RuntimeError):
@@ -62,6 +64,10 @@ class NormalizeExecutionFailed(RuntimeError):
 
 class ReconcileExecutionFailed(RuntimeError):
     """A confirmed terminal reconciliation failure ends this build execution."""
+
+
+class RelationshipExecutionFailed(RuntimeError):
+    """A confirmed terminal relationship failure ends this build execution."""
 
 
 def storage(role: str, bucket: str) -> Storage:
@@ -204,6 +210,7 @@ def prepare_build(pointer: dict) -> dict:
         'normalize_io': 'silver/normalize_report.py',
         'normalize_entrypoint': 'orchestration/jobs/normalize_metadata.py',
         **reconcile_report.CODE_PATHS,
+        **relationship_report.CODE_PATHS,
         'spark_adapter': 'orchestration/spark_adapter.py',
         'spark_defaults': 'orchestration/spark/spark-defaults.conf',
         'identity': 'silver/identity.py',
@@ -216,7 +223,8 @@ def prepare_build(pointer: dict) -> dict:
     code = {name: {'path': code_paths[name], 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
             for name, path in source_files.items()}
     config = {**profile_settings(), 'lineage': lineage_settings(), 'normalize_metadata': normalize_settings(),
-              'reconcile_documents': reconcile_report.settings()}
+              'reconcile_documents': reconcile_report.settings(),
+              'resolve_relationships': relationship_report.settings()}
     dependencies = {name: version(name) for name in ('rag-office', 'boto3', 'psycopg2-binary')}
     dependencies['pyspark'] = '4.1.1'
     spec = make_build_spec(download_result=result, source_plan=source_plan,
@@ -736,24 +744,22 @@ def run_normalize_metadata(pointer: dict, environment: dict[str, str]) -> dict:
     }
 
 
-def _reconcile_upstream(catalog: StageAttemptCatalog, pointer: dict, build: dict) -> dict:
+def _completed_upstream(catalog: StageAttemptCatalog, pointer: dict,
+                        stages: tuple[tuple[str, str, str], ...], task_name: str) -> dict:
     upstream = {}
-    for name, stage, attempt_id in (
-        ('normalize', NORMALIZE_STAGE, pointer['stage_attempt_id']),
-        ('lineage', 'LINEAGE', pointer['lineage_stage_attempt_id']),
-    ):
+    for name, stage, attempt_id in stages:
         expected = {
             'request_ref': pointer[f'{name}_request_ref'],
             'request_sha256': pointer[f'{name}_request_sha256'],
             'checkpoint_ref': pointer[f'{name}_completion_ref'],
             'checkpoint_sha256': pointer[f'{name}_completion_sha256'],
         }
-        attempt = catalog.get_latest_attempt(build['execution_id'], stage)
+        attempt = catalog.get_latest_attempt(pointer['execution_id'], stage)
         if (attempt is None or attempt['status'] != 'SUCCEEDED' or str(attempt['stage_attempt_id']) != attempt_id
                 or any(attempt[key] != value for key, value in expected.items())):
-            raise ValueError(f'No matching completed {stage} attempt for reconciliation')
+            raise ValueError(f'No matching completed {stage} attempt for {task_name}')
         upstream[name] = {**expected, 'stage_attempt_id': attempt_id}
-    return upstream
+    return upstream 
 
 
 def _reconcile_is_terminal(attempt: dict) -> bool:
@@ -783,7 +789,10 @@ def run_reconcile_documents(pointer: dict, environment: dict[str, str]) -> dict:
     frozen = {
         **{key: build[key] for key in (*normalize_report.BUILD_FIELDS, 'silver_bucket', 'code')},
         **{key: pointer[key] for key in ('build_request_ref', 'build_request_sha256')},
-        'upstream': _reconcile_upstream(catalog, pointer, build),
+        'upstream': _completed_upstream(catalog, pointer, (
+            ('normalize', NORMALIZE_STAGE, pointer['stage_attempt_id']),
+            ('lineage', 'LINEAGE', pointer['lineage_stage_attempt_id']),
+        ), 'reconciliation'),
         'config': build['config']['reconcile_documents'],
     }
     inputs = reconcile_report.load_inputs(store, frozen)
@@ -824,3 +833,79 @@ def run_reconcile_documents(pointer: dict, environment: dict[str, str]) -> dict:
         attempt = catalog.mark_succeeded(attempt_id, checkpoint_ref=artifact['ref'], checkpoint_sha256=artifact['sha256'])
     return {**prepared, 'reconcile_status': 'SUCCEEDED', 'reconcile_completion_ref': attempt['checkpoint_ref'],
             'reconcile_completion_sha256': attempt['checkpoint_sha256'], 'pipeline_status': 'RECONCILE_DOCUMENTS_COMPLETE'}
+
+
+def _relationship_failure_is_terminal(attempt: dict) -> bool:
+    return (attempt['status'] == 'FAILED'
+            and (not attempt['retryable'] or attempt['attempt_no'] >= MAX_RELATIONSHIP_ATTEMPTS))
+
+
+def _fail_relationship_execution(attempt: dict) -> None:
+    code = ('RESOLVE_RELATIONSHIPS_ATTEMPT_BUDGET_EXHAUSTED' if attempt['retryable'] else attempt['error_code'])
+    BuildCatalog(connect_catalog).fail(str(attempt['execution_id']), error_code=code, error_ref=attempt['error_ref'])
+    raise RelationshipExecutionFailed(f"{code} | inspect {attempt['error_ref']}")
+
+
+def run_resolve_relationships(pointer: dict, environment: dict[str, str]) -> dict:
+    """Resolve relationships for one execution using committed lineages and catalog."""
+    _, requests, _ = context_for(pointer)
+    store = requests.store
+    build = _lineage_build(store, pointer)
+    catalog = StageAttemptCatalog(connect_catalog)
+    root = relationship_report.output_root(build['silver_build_id'], build['execution_id'])
+    previous = catalog.get_latest_attempt(build['execution_id'], relationship_report.STAGE)
+    if previous is not None and _relationship_failure_is_terminal(previous):
+        if previous['output_prefix'] != store.uri(f"{root}/{previous['stage_attempt_id']}/"):
+            raise ValueError('Terminal relationship attempt belongs to a different output location')
+        _fail_relationship_execution(previous)
+
+    frozen = {
+        **{key: build[key] for key in (*normalize_report.BUILD_FIELDS, 'silver_bucket', 'code')},
+        **{key: pointer[key] for key in ('build_request_ref', 'build_request_sha256')},
+        'upstream': _completed_upstream(catalog, pointer, (
+            ('lineage', 'LINEAGE', pointer['lineage_stage_attempt_id']),
+            ('reconcile', reconcile_report.STAGE, pointer['stage_attempt_id']),
+        ), 'relationship resolution'),
+        'config': build['config']['resolve_relationships'],
+    }
+    inputs = relationship_report.load_inputs(store, frozen)
+    attempt = catalog.get_or_start_attempt(build['execution_id'], relationship_report.STAGE,
+                                           max_attempts=MAX_RELATIONSHIP_ATTEMPTS, output_root=store.uri(root))
+    attempt_id = str(attempt['stage_attempt_id'])
+    key = f'{root}/{attempt_id}'
+    ref = store.uri(key + '/request.json')
+    if attempt['output_prefix'] != store.uri(key + '/') or attempt['request_ref'] not in (None, ref):
+        raise ValueError('Relationship attempt belongs to a different output or request location')
+    expected = {
+        **frozen, 'inputs': inputs, 'record_version': 1, 'stage': relationship_report.REQUEST_STAGE,
+        'stage_attempt_id': attempt_id, 'attempt_no': attempt['attempt_no'], 'output_key': key,
+        'data_output_prefix': build['output_prefix'] + f'{relationship_report.STAGE_LABEL}/{attempt_id}/',
+    }
+    if attempt['status'] != 'SUCCEEDED':
+        requests.get_or_create(key + '/request.json', lambda: expected)
+    request, digest = relationship_report.load_request(store, ref)
+    if request != expected or attempt['request_sha256'] not in (None, digest):
+        raise ValueError('Persisted relationship request differs from its inputs or attempt')
+    prepared = {
+        **pointer, 'reconcile_stage_attempt_id': frozen['upstream']['reconcile']['stage_attempt_id'],
+        'stage_attempt_id': attempt_id, 'attempt_no': attempt['attempt_no'], 'spark_image': build['spark_image'],
+        'relationships_request_ref': ref, 'relationships_request_sha256': digest,
+    }
+    if attempt['status'] == 'SUCCEEDED':
+        relationship_report.load_completion(store, request, digest, attempt['checkpoint_ref'], attempt['checkpoint_sha256'])
+    else:
+        catalog.record_request(attempt_id, request_ref=ref, request_sha256=digest)
+        outcome = run_relationships_container(prepared, store, environment)
+        if outcome['container_state'] != 'exited' or outcome['exit_code'] != 0:
+            failure = _record_spark_failure(store, catalog, prepared, outcome, relationship_report)
+            if _relationship_failure_is_terminal(failure):
+                _fail_relationship_execution(failure)
+            raise RuntimeError(f"Relationship attempt {failure['attempt_no']}/{MAX_RELATIONSHIP_ATTEMPTS} failed | "
+                               f"{failure['error_code']} | inspect {failure['error_ref']}")
+        artifact = relationship_report.publish_completion(store, prepared, outcome)
+        attempt = catalog.mark_succeeded(attempt_id, checkpoint_ref=artifact['ref'], checkpoint_sha256=artifact['sha256'])
+    return {
+        **prepared, 'relationships_status': 'SUCCEEDED', 'relationships_completion_ref': attempt['checkpoint_ref'],
+        'relationships_completion_sha256': attempt['checkpoint_sha256'],
+        'pipeline_status': 'RESOLVE_RELATIONSHIPS_COMPLETE',
+    }
