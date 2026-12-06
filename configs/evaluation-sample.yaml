@@ -1,0 +1,14 @@
+target_size: 1000                # Số văn bản mục tiêu
+seed: 42                        # Giá trị cố định để chọn lại cùng mẫu
+holdout_percent: 20             # Tỷ lệ mẫu giữ lại để đánh giá
+minimum_by_flag:                # Số mẫu tối thiểu mong muốn theo nhóm
+  ordinary: 350                 # Văn bản thông thường
+  table: 100                    # Có bảng HTML
+  complex_table: 60             # Có bảng phức tạp
+  appendix: 100                 # Có dấu hiệu phụ lục
+  multiple_components: 50       # Có dấu hiệu nhiều phần văn bản
+  html_difficult: 30            # HTML có dấu hiệu khó xử lý
+  long: 100                     # Văn bản thuộc nhóm dài
+  html_empty: 20                # Nội dung HTML rỗng
+  missing_content_in_snapshot: 30 # Thiếu content trong snapshot
+  content_conflict: 20          # Có các bản content xung đột
