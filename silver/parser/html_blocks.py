@@ -108,11 +108,11 @@ def _layout_rows(table: dict) -> list[list[dict]]:
     for block in table['blocks']:
         parts = block['blocks'] if block['tag'] in {'tbody', 'tfoot'} else [block]
         for part in parts:
-            if part['type'] != 'table_row' or not part['blocks']:
+            if part['type'] != 'table_row' or not part['blocks']: #bắt buộc phải có hàng
                 return []
-            if any(cell['tag'] != 'td' for cell in part['blocks']):
+            if any(cell['tag'] != 'td' for cell in part['blocks']): #bắt buộc phải có cột
                 return []
-            rows.append(part['blocks'])
+            rows.append(part['blocks']) #Dữ liệu của 1 hàng trong bảng
     return rows
 
 
@@ -160,6 +160,7 @@ def _document_blocks(body: etree._Element) -> list[dict]:
     if len(content) != 1 or content[0]['type'] != 'table' or not _wraps_article(content[0]):
         return blocks
 
+    #Nếu block sau khi lọc header mà vẫn còn bảng thì tiếp tục unwrap
     wrapper = content[0]
     promoted = list(_unwrap_table(wrapper['blocks']))
     for block in promoted:
