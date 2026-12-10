@@ -110,8 +110,10 @@ def _layout_rows(table: dict) -> list[list[dict]]:
     for block in table['blocks']:
         parts = block['blocks'] if block['tag'] in {'tbody', 'tfoot'} else [block]
         for part in parts:
-            if part['type'] != 'table_row' or not part['blocks']: #bắt buộc phải có hàng
+            if part['type'] != 'table_row': #bắt buộc phải có hàng
                 return []
+            if not part['blocks']:
+                continue #Bỏ qua hàng rỗng và xét các hàng tiếp theo
             if any(cell['tag'] != 'td' for cell in part['blocks']): #bắt buộc phải có cột
                 return []
             rows.append(part['blocks']) #Dữ liệu của 1 hàng trong bảng

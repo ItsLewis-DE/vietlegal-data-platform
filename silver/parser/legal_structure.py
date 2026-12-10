@@ -30,6 +30,10 @@ _COMPONENT_TITLES = {
     'quyết định': 'decision', 'quy định': 'regulation', 'quy chế': 'regulation',
     'hướng dẫn': 'guidance', 'điều lệ': 'charter',
 }
+_ATTACHMENT_TITLES = (
+    'bộ thủ tục', 'danh mục', 'đề án', 'kế hoạch', 'chương trình',
+    'bảng giá', 'quy chuẩn', 'biểu mẫu',
+)
 _ATTACHED = re.compile(r'^\(?\s*(?:ban hành\s+)?kèm theo\b', re.I)
 _APPENDIX = re.compile(r'^phụ lục(?:\s+(?:[ivxlcdm]+|\d+|[a-zđ]))?(?:$|\s*[:.–-]\s*.+$)', re.I)
 
@@ -97,6 +101,9 @@ def _component_kind(text: str, following: str, first: bool) -> str:
         for prefix, kind in _COMPONENT_TITLES.items():
             if title == prefix or title.startswith(prefix + ' '):
                 return kind
+        for prefix in _ATTACHMENT_TITLES:
+            if title == prefix or title.startswith(prefix + ' '):
+                return 'attachment'
     return ''
 
 

@@ -111,6 +111,17 @@ class MentionAddressTests(unittest.TestCase):
         result = build_legal_structure(parse_html_blocks(html))
         self.assertEqual([c['type'] for c in result['components']], ['decision', 'regulation'])
 
+    def test_attached_document_titles(self):
+        for title in ('BỘ THỦ TỤC', 'DANH MỤC', 'ĐỀ ÁN', 'KẾ HOẠCH',
+                      'CHƯƠNG TRÌNH', 'BẢNG GIÁ', 'QUY CHUẨN', 'BIỂU MẪU'):
+            with self.subTest(title=title):
+                base = '<p>QUYẾT ĐỊNH</p><p>Điều 1. Ban hành</p>'
+                result = build_legal_structure(parse_html_blocks(
+                    base + f'<p>{title} ÁP DỤNG</p><p>(Ban hành kèm theo Quyết định số 1)</p>'))
+                self.assertEqual([c['type'] for c in result['components']], ['decision', 'attachment'])
+                result = build_legal_structure(parse_html_blocks(base + f'<p>{title} ÁP DỤNG</p>'))
+                self.assertEqual(len(result['components']), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
