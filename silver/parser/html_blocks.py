@@ -9,7 +9,7 @@ from lxml import etree, html as lxml_html
 
 PARSER_VERSION = 'legal-html-blocks-v2'
 _HEADINGS = {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}
-_HIDDEN = {'script', 'style', 'template'}
+_HIDDEN = {'script', 'style', 'template', 'noscript'}
 _STRUCTURES = {
     'ol': 'list', 'ul': 'list', 'dl': 'list',
     'li': 'list_item', 'dt': 'list_item', 'dd': 'list_item',
@@ -27,6 +27,7 @@ _ATTRIBUTES = {
     'th': ('rowspan', 'colspan', 'scope', 'headers'), 'td': ('rowspan', 'colspan', 'headers'),
 }
 _WHITESPACE = re.compile(r'\s+')
+_INVISIBLE = re.compile(r'[\xad\u200b\u200c\u200d\ufeff]')
 _SPACES = re.compile(r' +')
 _TABLE_SCAFFOLDING = {'table_caption', 'table_section', 'table_row', 'table_cell'}
 _ARTICLE_HEADING = re.compile(r'^\s*(?:điều\s+\d+\w*(?:[.:]\s|$)|chương\s+[ivxlcdm]+\b)', re.I | re.M)
@@ -54,7 +55,8 @@ def _parts(element: etree._Element) -> Iterator[str | etree._Element]:
 
 
 def _take_text(element: etree._Element, pending: list[str]) -> list[dict]:
-    text = '\n'.join(_SPACES.sub(' ', line).strip(' ') for line in ''.join(pending).split('\n')).strip()
+    cleaned = _INVISIBLE.sub('', ''.join(pending))
+    text = '\n'.join(_SPACES.sub(' ', line).strip(' ') for line in cleaned.split('\n')).strip()
     pending.clear()
     if not text:
         return []

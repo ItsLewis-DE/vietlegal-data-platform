@@ -13,12 +13,14 @@ _AMEND = r'(?:sửa đổi(?:,?\s*(?:và\s+)?bổ sung)?|bổ sung|thay thế|b�
 _BEFORE_TARGET = re.compile(rf'\b{_AMEND}\s*$', re.I)
 _AFTER_TARGET = re.compile(rf'^\s+(?:được|bị)\s+{_AMEND}\b', re.I)
 _BEFORE_REFERENCE = re.compile(r'\b(?:theo|tại|căn cứ|quy định ở|phù hợp với|dẫn chiếu đến)\s*$', re.I)
-_INTRO = re.compile(r'\bnhư sau\s*:\s*$', re.I)
-_INLINE_QUOTE = re.compile(r'\bnhư sau\s*:\s*(?=[“"])', re.I)
+_INTRO = re.compile(r'\bnhư sau\s*:?\s*$', re.I)
+_INLINE_QUOTE = re.compile(r'\bnhư sau\s*:?\s*(?=[“"])', re.I)
+_INLINE_COLON_QUOTE = re.compile(r':\s*(?=[“"])')
 _UPPER_LEVEL = re.compile(
     r'^(?P<label>(?P<kind>phần|chương|mục|tiểu mục)\s+(?:thứ\s+\w+|[ivxlcdm]+|\d+[a-zđ]?))'
     r'(?=$|[.:\s–-])', re.I)
 _ARTICLE = re.compile(rf'^(Điều\s+{_NUMBER})(?=$|[.:](?:\s|$))', re.I)
+_ROMAN_SECTION = re.compile(r'^([IVXLCDM]+\.)(?=\s|$)')
 _CLAUSE = re.compile(r'^(\d+[a-zđ]?\.)(?=\s|$)', re.I)
 _POINT = re.compile(r'^([a-zđ]\))(?=\s|$)', re.I)
 _LEVEL_NAMES = {'phần': 'part', 'chương': 'chapter', 'mục': 'section', 'tiểu mục': 'subsection'}
@@ -42,6 +44,10 @@ def _units(block: dict, order: int, path: tuple = ()) -> Iterator[tuple[dict, st
             if line.strip():
                 location = {**ref, 'line': line_no}
                 intro = _INLINE_QUOTE.search(line)
+                if not intro:
+                    colon = _INLINE_COLON_QUOTE.search(line)
+                    if colon and re.search(_AMEND, line[:colon.start()], re.I):
+                        intro = colon
                 if intro: #Chưa hiểu chỗ này
                     yield {**location, 'segment': 1}, block['type'], line[:intro.end()].strip()
                     yield {**location, 'segment': 2}, block['type'], line[intro.end():].strip()
@@ -56,10 +62,14 @@ def _units(block: dict, order: int, path: tuple = ()) -> Iterator[tuple[dict, st
             yield ref, block['type'], ''
 
 #kind là tên cấp. VD: tên cấp: chương, nhãn: chương I
-def _heading(text: str) -> tuple[str, str]:
+def _heading(text: str, allow_roman: bool = False) -> tuple[str, str]:
     match = _UPPER_LEVEL.match(text) #tìm các cấp như: phần, chương, mục ở đầu văn bản
     if match:
         return _LEVEL_NAMES[match['kind'].casefold()], match['label'] #Đổi kind sang loại mà code sử dụng. VD như chương: chapter
+    if allow_roman:
+        match = _ROMAN_SECTION.match(text)
+        if match:
+            return 'section', match[1]
     for kind, pattern in (('article', _ARTICLE), ('clause', _CLAUSE), ('point', _POINT)):
         match = pattern.match(text)
         if match:
@@ -110,13 +120,14 @@ def _mentions(text: str, ref: dict, owner: dict, first_id: int) -> list[dict]:
 
 
 class _Tree:
-    def __init__(self, warnings: list):
+    def __init__(self, warnings: list, has_articles: bool = True):
         self.components = [] #Lưu các phần lớn
         self.nodes = [] #Lưu các node trong cây cấu trúc như chương, điều,.. Mỗi node có id và parent_id
         self.mentions = [] #Lưu các văn bản nhắc đến địa chỉ pháp lý
         self.warnings = list(warnings)
         self.stack = [] #Phần tử cuối của nó là node hiện tại. Khi gặp một khoản mới, bỏ các cấp k phù hợp khỏi stack rồi thêm khoản mới vào
         self.labels = set() #Giúp phát hiện bị trùng tag. Ví dụ cùng một điều có 2 khoản đều ghi 1.
+        self.has_articles = has_articles
         self.new_component('document', '', None)
 
     def new_component(self, kind: str, title: str, ref: dict | None) -> None:
@@ -138,12 +149,11 @@ class _Tree:
         return node
 
     def open_heading(self, kind: str, label: str, ref: dict) -> None:
-        required = {'clause': 'article', 'point': {'clause', 'article'}}.get(kind)
-        # khoản cần có điều
-        #điểm cần có khoản
-        if required and self.stack[0]['type'] != 'replacement_quote' and not any(
-            n['type'] == required for n in self.stack
-        ):
+        required_map = ({'clause': {'article'}, 'point': {'clause', 'article'}}
+                        if self.has_articles else {'point': {'clause'}})
+        required = required_map.get(kind)
+        in_quote = bool(self.stack and self.stack[0]['type'] == 'replacement_quote')
+        if required and not in_quote and not any(n['type'] in required for n in self.stack):
             self.warnings.append({'code': 'UNCERTAIN_PARENT', 'label': label, **ref})
             return
         while self.stack and _RANK.get(self.stack[-1]['type'], -1) >= _RANK[kind]:
@@ -171,6 +181,7 @@ def build_legal_structure(parsed: dict) -> dict:
                 'nodes': [], 'mentions': [], 'warnings': tree.warnings}
 
     units = [unit for block in parsed['blocks'] for unit in _units(block, block['order'])]
+    tree.has_articles = any(_ARTICLE.match(text) for _, _, text in units if text)
     blocks_by_order = {block['order']: block for block in parsed['blocks']}
     pending_quote = None
     quote = None #Lưu node của đoạn trích đang xử lí
@@ -192,7 +203,7 @@ def build_legal_structure(parsed: dict) -> dict:
                 for location, cell_text in _table_text(block, ref):
                     tree.mentions.extend(_mentions(cell_text, location, owner, len(tree.mentions) + 1)) #Hàm này trả về một list chứa các dict chứa mention và meta của nó như vị trí,..
             #Kiểm tra bảng xem có trong quote đang mwor k
-            if quote is not None and quote['source_blocks'][-1] != ref['block']:
+            if quote is not None and (not quote['source_blocks'] or quote['source_blocks'][-1] != ref['block']):
                 quote['source_blocks'].append(ref['block'])
             pending_quote = None
             continue
@@ -219,10 +230,14 @@ def build_legal_structure(parsed: dict) -> dict:
             else:
                 quote_depth = (quote_depth + text.count('"')) % 2
         else: #Khi parser không ở trong quote, kiểm tra mở đầu có phải một component mới k
-            following = units[index + 1][2] if index + 1 < len(units) else '' # tuple của unit tiếp theo
-            if (following.isupper() and not _ATTACHED.match(following)
-                    and not _heading(following)[0] and index + 2 < len(units)):
-                following = units[index + 2][2]
+            following = ''
+            for look in range(index + 1, min(index + 6, len(units))):
+                candidate = units[look][2]
+                if not candidate or _heading(candidate, allow_roman=not tree.has_articles)[0]:
+                    break
+                if _ATTACHED.match(candidate):
+                    following = candidate
+                    break
             first = tree.component['type'] == 'document' and not tree.nodes
             component_kind = _component_kind(text, following, first)
             if component_kind:
@@ -231,7 +246,7 @@ def build_legal_structure(parsed: dict) -> dict:
                 else:
                     tree.new_component(component_kind, text, ref)
 
-        level, label = _heading(line)
+        level, label = _heading(line, allow_roman=not tree.has_articles and quote is None)
         if level: #Nếu là headnig thì mở node
             tree.open_heading(level, label, ref)
         owner = tree.owner()
@@ -244,7 +259,7 @@ def build_legal_structure(parsed: dict) -> dict:
             tree.stack = enclosing_stack #Khôi phục stack bên ngoài quote
             quote = None #Đánh dấu k còn quote đang mở
         #Khi mà gặp cái _INTRO thì nó bắt đầu mở quote
-        elif quote is None and _INTRO.search(line) and re.search(_AMEND, line, re.I):
+        elif quote is None and (_INTRO.search(line) or line.endswith(':')) and re.search(_AMEND, line, re.I):
             pending_quote = [m['id'] for m in mentions if m['role'] == 'amendment_target']
     #nếu tới cuối mà còn thấy quote đang mở thì báo lỗi
     if quote is not None:
