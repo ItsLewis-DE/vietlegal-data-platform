@@ -206,7 +206,7 @@ def build_legal_structure(parsed: dict) -> dict:
             if kind in ('layout_header', 'layout_footer', 'data'): #Nếu như gặp bảng
                 block = blocks_by_order[ref['block']] #Vì unit không giữ nội dung của các ô trong bảng
                 for step in ref.get('child_path', ()):
-                    block = block['blocks'][step]
+                    block = block['blocks'][step] #Nếu bảng nằm bên trong block đó thì nó dựa vào child_path để đi vào block của bảng 
                 for location, cell_text in _table_text(block, ref):
                     tree.mentions.extend(_mentions(cell_text, location, owner, len(tree.mentions) + 1)) #Hàm này trả về một list chứa các dict chứa mention và meta của nó như vị trí,..
             #Kiểm tra bảng xem có trong quote đang mwor k
