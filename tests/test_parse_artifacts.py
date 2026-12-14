@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from silver.parser.artifacts import (
-    make_node_id, make_parse_artifact_id, make_parser_spec, parse_document,
+    make_parse_artifact_id, make_parser_spec, parse_document,
 )
 
 
@@ -56,13 +56,28 @@ class ParseArtifactTests(unittest.TestCase):
         for other in (self.parse(html + ' '), self.parse(html, id='123')):
             self.assertNotEqual(other['build_document']['document_version_id'], build['document_version_id'])
             self.assertNotEqual(other['parse_artifact']['parse_artifact_id'], artifact['parse_artifact_id'])
-            self.assertNotEqual(other['parse_artifact']['nodes'][0]['node_id'], artifact['nodes'][0]['node_id'])
+            self.assertEqual(other['parse_artifact']['nodes'][0]['id'], artifact['nodes'][0]['id'])
         new_id = make_parse_artifact_id(build['document_key'], artifact['html_hash'], 'new-spec')
         self.assertNotEqual(new_id, artifact['parse_artifact_id'])
 
+    def test_manual_version_changes_artifact_only(self):
+        html = '<p>Điều 1. Nội dung</p>'
+        before = self.parse(html)
+        with patch('silver.parser.artifacts.PARSER_VERSION', 'next-version'):
+            spec = make_parser_spec()
+            with self.assertRaisesRegex(ValueError, 'Parser spec'):
+                self.parse(html)
+            after = parse_document(self.document(html), self.context, spec)
+        self.assertEqual(after['parse_artifact']['pipeline_version'], 'next-version')
+        self.assertNotEqual(spec['parser_spec_hash'], self.spec['parser_spec_hash'])
+        self.assertNotEqual(before['parse_artifact']['parse_artifact_id'],
+                            after['parse_artifact']['parse_artifact_id'])
+        self.assertEqual(before['build_document']['document_version_id'],
+                         after['build_document']['document_version_id'])
+
     def test_incompatible_parser_spec_cannot_label_new_output(self):
         stale = make_parser_spec()
-        stale['code_hashes']['legal_tables.py'] = 'old-code'
+        stale['parser_spec_hash'] = 'old-hash'
         with self.assertRaisesRegex(ValueError, 'Parser spec'):
             parse_document(self.document('<p>Văn bản</p>'), self.context, stale)
         self.assertEqual(self.spec, make_parser_spec())
@@ -75,14 +90,12 @@ class ParseArtifactTests(unittest.TestCase):
         )['parse_artifact']
         first, clause, second = artifact['nodes']
         self.assertNotEqual(first['component_id'], second['component_id'])
-        self.assertNotEqual(first['node_id'], second['node_id'])
-        self.assertEqual(first['node_id'], make_node_id(artifact['parse_artifact_id'], first['id']))
-        self.assertIsNone(first['parent_node_id'])
+        self.assertNotEqual(first['id'], second['id'])
+        self.assertTrue(all('node_id' not in node for node in artifact['nodes']))
+        self.assertEqual(first['parent_id'], first['component_id'])
         self.assertEqual(clause['parent_id'], first['id'])
-        self.assertEqual(clause['parent_node_id'], first['node_id'])
-        self.assertEqual(artifact['tables'][0]['owner_node_id'], clause['node_id'])
-        self.assertEqual(artifact['tables'][0]['local_owner_node_id'], clause['id'])
-        self.assertEqual([m['source_node_id'] for m in artifact['mentions']], [clause['node_id']] * 2)
+        self.assertEqual(artifact['tables'][0]['owner_node_id'], clause['id'])
+        self.assertEqual([m['source_node_id'] for m in artifact['mentions']], [clause['id']] * 2)
         self.assertEqual(excerpt(artifact, first), 'Điều 1. Nội dung')
         self.assertNotIn('Phạm vi', excerpt(artifact, artifact['components'][0]))
 
