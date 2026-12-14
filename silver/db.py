@@ -4,8 +4,6 @@ from contextlib import contextmanager
 import os
 
 from dotenv import load_dotenv
-import psycopg2
-from psycopg2.extras import RealDictCursor
 
 
 def connect_catalog():
@@ -14,6 +12,8 @@ def connect_catalog():
     On the host use POSTGRES_PORT. Inside Compose explicitly set
     CATALOG_DB_HOST=postgres and CATALOG_DB_PORT=5432.
     """
+    import psycopg2
+
     load_dotenv('.env', override=False)
     password = os.getenv('SILVER_DB_PASSWORD')
     if not password:
@@ -29,6 +29,8 @@ def connect_catalog():
 @contextmanager
 def transaction(connect):
     """Own one connection, commit/rollback the operation, and always close it."""
+    from psycopg2.extras import RealDictCursor
+
     connection = connect()
     try:
         with connection: #tự động rollback khi gặp lỗi

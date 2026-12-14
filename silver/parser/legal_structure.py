@@ -1,7 +1,7 @@
 import re
 from collections.abc import Iterator
 
-STRUCTURE_VERSION = 'legal-structure-v1'
+STRUCTURE_VERSION = 'legal-structure-v2'
 _NUMBER = r'[0-9]+[a-zđ]?'
 _LETTER = r'[a-zđ]'
 _ADDRESS = re.compile(
@@ -52,9 +52,12 @@ def _units(block: dict, order: int, path: tuple = ()) -> Iterator[tuple[dict, st
                     colon = _INLINE_COLON_QUOTE.search(line)
                     if colon and re.search(_AMEND, line[:colon.start()], re.I):
                         intro = colon
-                if intro: #Chưa hiểu chỗ này
-                    yield {**location, 'segment': 1}, block['type'], line[:intro.end()].strip()
-                    yield {**location, 'segment': 2}, block['type'], line[intro.end():].strip()
+                if intro:
+                    # Keep offsets in the original P3-01 line, before stripping either segment.
+                    first = line[:intro.end()].rstrip()
+                    second = line[intro.end():].lstrip()
+                    yield {**location, 'segment': 1, 'line_end': len(first)}, block['type'], first
+                    yield {**location, 'segment': 2, 'line_start': len(line) - len(second)}, block['type'], second
                 else:
                     yield location, block['type'], line.strip()
     elif block['type'] == 'table':
@@ -107,7 +110,7 @@ def _component_kind(text: str, following: str, first: bool) -> str:
     return ''
 
 
-def _mentions(text: str, ref: dict, owner: dict, first_id: int) -> list[dict]:
+def _mentions(text: str, ref: dict, owner: dict, first_id: int, *, offset: int = 0) -> list[dict]:
     found = []
     for match in _ADDRESS.finditer(text):
         before, after = text[:match.start()], text[match.end():] #Lấy 2 phần gần mention để đoán vai trò của mention đó
@@ -120,6 +123,7 @@ def _mentions(text: str, ref: dict, owner: dict, first_id: int) -> list[dict]:
         found.append({
             'id': f'm{first_id + len(found)}', 'source_node_id': owner.get('id') if 'parent_id' in owner else None,
             'component_id': owner.get('component_id', owner['id']), **ref, 'text': match[0],
+            'match_start': offset + match.start(), 'match_end': offset + match.end(),
             'article': match['article'] or match['clause_article'] or match['point_article'],
             'clause': match['clause'] or match['point_clause'], 'point': match['point'], 'role': role,
         })
@@ -258,7 +262,9 @@ def build_legal_structure(parsed: dict) -> dict:
             tree.open_heading(level, label, ref)
         owner = tree.owner()
         owner['sources'].append(ref)
-        mentions = _mentions(line[len(label):], ref, owner, len(tree.mentions) + 1)
+        # Account for a preceding segment, the quote opener and the heading label.
+        offset = ref.get('line_start', 0) + (len(text) - len(line)) + len(label)
+        mentions = _mentions(line[len(label):], ref, owner, len(tree.mentions) + 1, offset=offset)
         tree.mentions.extend(mentions)
 
         #Kiểm tra quote đã đóng chưa

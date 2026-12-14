@@ -4,7 +4,7 @@ import re
 from collections.abc import Iterator
 from itertools import chain
 
-TABLE_VERSION = 'legal-tables-v1'
+TABLE_VERSION = 'legal-tables-v2'
 _HEADER = re.compile(r'^(?:stt|tt|số thứ tự|nội dung|đơn vị(?: tính)?|mức phí|hồ sơ)\s*(?:$|\()', re.I)
 _SERIAL = {'stt', 'tt', 'số thứ tự'}
 _UNIT_LINE = re.compile(r'^đơn vị(?:\s+tính)?\s*:\s*(.+)$', re.I)
@@ -94,7 +94,8 @@ def _place_cells(rows: list) -> tuple[list, list, int]:
                     col = candidate + 1
                 candidate += 1 #Tăng lên để kiểm tra cột tiếp theo
             cell = {'row': r, 'col': col, 'rowspan': rs, 'colspan': cs,
-                    'dom_path': block['dom_path'], 'tag': block['tag'], 'text': _text(block)}
+                    'child_path': [*row_path, index], 'dom_path': block['dom_path'],
+                    'tag': block['tag'], 'text': _text(block)}
             anchors.append(cell)
             for inner, inner_path, before in _nested_tables(block, (*row_path, index)):
                 nested.append((inner, inner_path, before, [r, col]))
