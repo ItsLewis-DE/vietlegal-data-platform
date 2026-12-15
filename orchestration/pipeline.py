@@ -16,14 +16,14 @@ from bronze.source import RUN_PATTERN, load_config, pin_source
 from bronze.storage import Storage
 from silver.builds import BuildCatalog, InvalidTransition
 from silver.db import connect_catalog
-from silver.identity import canonical_bytes, make_build_spec
+from silver.identity import canonical_bytes, make_build_spec, snapshot_id
 from silver.lookup import lookup_build
 from orchestration.requests import RequestStore
 from orchestration.spark_adapter import (
     run_lineage_container, run_normalize_container, run_profile_container, run_reconcile_container,
-    run_relationships_container,
+    run_parse_container, run_relationships_container,
 )
-from silver import lineage_report, normalize_report, reconcile_report, relationship_report
+from silver import lineage_report, normalize_report, parse_report, reconcile_report, relationship_report
 from silver.lineage import settings as lineage_settings
 from silver.jobs.profile import settings as profile_settings
 from silver.normalize import REQUEST_STAGE as NORMALIZE_REQUEST_STAGE, STAGE as NORMALIZE_STAGE
@@ -40,6 +40,7 @@ MAX_LINEAGE_ATTEMPTS = 3
 MAX_NORMALIZE_ATTEMPTS = 3
 MAX_RECONCILE_ATTEMPTS = 3
 MAX_RELATIONSHIP_ATTEMPTS = 3
+MAX_PARSE_ATTEMPTS = 3
 
 
 class ProfileRetryRequired(RuntimeError):
@@ -68,6 +69,10 @@ class ReconcileExecutionFailed(RuntimeError):
 
 class RelationshipExecutionFailed(RuntimeError):
     """A confirmed terminal relationship failure ends this build execution."""
+
+
+class ParseExecutionFailed(RuntimeError):
+    """A confirmed terminal parser failure ends this execution."""
 
 
 def storage(role: str, bucket: str) -> Storage:
@@ -99,10 +104,12 @@ def read_uri(store: Storage, ref: str) -> bytes:
 
 
 def prepare_run(dag_id: str, dag_run_id: str, conf: dict) -> dict:
-    allowed = {'bronze_run_id', 'max_attempts', 'max_concurrent_files', 'max_attempts_per_file'}
+    numeric = {'max_attempts', 'max_concurrent_files', 'max_attempts_per_file'}
+    allowed = numeric | {'bronze_run_id', 'parse_mode', 'sample_id'}
+    parse_report.validate_mode(conf)
     if set(conf) - allowed:
         raise ValueError('Unsupported DAG configuration fields')
-    for key in allowed - {'bronze_run_id'}:
+    for key in numeric:
         if key in conf and (type(conf[key]) is not int or conf[key] < 1):
             raise ValueError(f'{key} must be a positive integer')
     run_key = hashlib.sha256(canonical_bytes([dag_id, dag_run_id])).hexdigest()
@@ -219,6 +226,9 @@ def prepare_build(pointer: dict) -> dict:
         'lookup': 'silver/lookup.py',
         'orchestration': 'orchestration/pipeline.py',
     }
+    parse_enabled = 'parse_mode' in context['settings']
+    if parse_enabled:
+        code_paths.update(parse_report.CODE_PATHS)
     source_files = {name: ROOT / path for name, path in code_paths.items()}
     code = {name: {'path': code_paths[name], 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
             for name, path in source_files.items()}
@@ -227,6 +237,11 @@ def prepare_build(pointer: dict) -> dict:
               'resolve_relationships': relationship_report.settings()}
     dependencies = {name: version(name) for name in ('rag-office', 'boto3', 'psycopg2-binary')}
     dependencies['pyspark'] = '4.1.1'
+    if parse_enabled:
+        config['parse_documents'] = parse_report.settings(
+            context['settings'], snapshot_id(source_plan), source_plan['repo_id'],
+        )
+        dependencies['lxml'] = '6.2.1'
     spec = make_build_spec(download_result=result, source_plan=source_plan,
                            source_files=source_files, config=config, dependencies=dependencies)
     bucket = source_plan['storage']['bucket']
@@ -908,4 +923,75 @@ def run_resolve_relationships(pointer: dict, environment: dict[str, str]) -> dic
         **prepared, 'relationships_status': 'SUCCEEDED', 'relationships_completion_ref': attempt['checkpoint_ref'],
         'relationships_completion_sha256': attempt['checkpoint_sha256'],
         'pipeline_status': 'RESOLVE_RELATIONSHIPS_COMPLETE',
+    }
+
+
+def _check_parse_failure(attempt: dict) -> None:
+    if attempt['status'] != 'FAILED' or (attempt['retryable'] and attempt['attempt_no'] < MAX_PARSE_ATTEMPTS):
+        return
+    code = 'PARSE_DOCUMENTS_ATTEMPT_BUDGET_EXHAUSTED' if attempt['retryable'] else attempt['error_code']
+    BuildCatalog(connect_catalog).fail(str(attempt['execution_id']), error_code=code, error_ref=attempt['error_ref'])
+    raise ParseExecutionFailed(f"{code} | inspect {attempt['error_ref']}")
+
+
+def run_parse_documents(pointer: dict, environment: dict[str, str]) -> dict:
+    """Parse the P2-04 catalog after P2-05. Retry only this stage under the existing execution."""
+    _, requests, _ = context_for(pointer)
+    store = requests.store
+    build = _lineage_build(store, pointer)
+    catalog = StageAttemptCatalog(connect_catalog)
+    root = parse_report.output_root(build['silver_build_id'], build['execution_id'])
+    previous = catalog.get_latest_attempt(build['execution_id'], parse_report.STAGE)
+    if previous is not None:
+        if previous['output_prefix'] != store.uri(f"{root}/{previous['stage_attempt_id']}/"):
+            raise ValueError('Parse attempt belongs to another output location')
+        _check_parse_failure(previous)
+
+    frozen = {
+        **{key: build[key] for key in (*normalize_report.BUILD_FIELDS, 'silver_bucket', 'code')},
+        **{key: pointer[key] for key in ('build_request_ref', 'build_request_sha256')},
+        'upstream': _completed_upstream(catalog, pointer, (
+            ('reconcile', reconcile_report.STAGE, pointer['reconcile_stage_attempt_id']),
+        ), 'document parsing'),
+        'config': build['config']['parse_documents'],
+        'lxml_version': build['dependencies']['lxml'],
+    }
+    inputs = parse_report.load_inputs(store, frozen)
+    attempt = catalog.get_or_start_attempt(build['execution_id'], parse_report.STAGE,
+                                           max_attempts=MAX_PARSE_ATTEMPTS, output_root=store.uri(root))
+    attempt_id = str(attempt['stage_attempt_id'])
+    key = f'{root}/{attempt_id}'
+    ref = store.uri(key + '/request.json')
+    if attempt['output_prefix'] != store.uri(key + '/') or attempt['request_ref'] not in (None, ref):
+        raise ValueError('Parse attempt belongs to a different output or request location')
+    expected = {
+        **frozen, 'inputs': inputs, 'record_version': 1, 'stage': parse_report.REQUEST_STAGE,
+        'stage_attempt_id': attempt_id, 'attempt_no': attempt['attempt_no'], 'output_key': key,
+        'data_output_prefix': build['output_prefix'] + f'{parse_report.STAGE_LABEL}/{attempt_id}/',
+    }
+    if attempt['status'] != 'SUCCEEDED':
+        requests.get_or_create(key + '/request.json', lambda: expected)
+    request, digest = parse_report.load_request(store, ref)
+    if request != expected or attempt['request_sha256'] not in (None, digest):
+        raise ValueError('Persisted parse request differs from its inputs or attempt')
+    prepared = {
+        **pointer, 'relationships_stage_attempt_id': pointer['stage_attempt_id'],
+        'stage_attempt_id': attempt_id, 'attempt_no': attempt['attempt_no'], 'spark_image': build['spark_image'],
+        'parse_request_ref': ref, 'parse_request_sha256': digest,
+    }
+    if attempt['status'] == 'SUCCEEDED':
+        parse_report.load_completion(store, request, digest, attempt['checkpoint_ref'], attempt['checkpoint_sha256'])
+    else:
+        catalog.record_request(attempt_id, request_ref=ref, request_sha256=digest)
+        outcome = run_parse_container(prepared, store, environment)
+        if outcome['container_state'] != 'exited' or outcome['exit_code'] != 0:
+            failure = _record_spark_failure(store, catalog, prepared, outcome, parse_report)
+            _check_parse_failure(failure)
+            raise RuntimeError(f"Parse attempt {failure['attempt_no']}/{MAX_PARSE_ATTEMPTS} failed | "
+                               f"{failure['error_code']} | inspect {failure['error_ref']}")
+        artifact = parse_report.publish_completion(store, prepared, outcome)
+        attempt = catalog.mark_succeeded(attempt_id, checkpoint_ref=artifact['ref'], checkpoint_sha256=artifact['sha256'])
+    return {
+        **prepared, 'parse_status': 'SUCCEEDED', 'parse_completion_ref': attempt['checkpoint_ref'],
+        'parse_completion_sha256': attempt['checkpoint_sha256'], 'pipeline_status': 'PARSE_DOCUMENTS_COMPLETE',
     }

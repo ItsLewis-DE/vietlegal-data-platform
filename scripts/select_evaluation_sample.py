@@ -111,6 +111,9 @@ def _create_once(path: Path, raw: bytes, *, keep_existing: bool = False) -> None
     with NamedTemporaryFile(dir=path.parent) as scratch:
         scratch.write(raw)
         scratch.flush()
+        # The scheduler and Spark read manifests under different container UIDs.
+        if not keep_existing:
+            os.fchmod(scratch.fileno(), 0o644)
         try:
             os.link(scratch.name, path)
         except FileExistsError:

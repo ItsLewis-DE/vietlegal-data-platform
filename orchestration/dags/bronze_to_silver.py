@@ -20,7 +20,7 @@ with DAG(
     default_args={'retries': 2, 'retry_delay': timedelta(seconds=30)},
     tags=['bronze', 'silver', 'source-profile'],
     doc_md='Bronze → Silver build preparation → source profile → source lineage → normalize metadata → '
-           'reconcile documents → resolve relationships. '
+           'reconcile documents → resolve relationships → parse documents (parse_mode=sample or full). '
            'Each source stage retries independently; the execution stays RUNNING for later Silver stages.',
 ) as dag:
     @task
@@ -108,6 +108,19 @@ with DAG(
         except RelationshipExecutionFailed as error:
             raise AirflowFailException(str(error)) from None
 
+    @task(retries=2, retry_delay=timedelta(seconds=30),
+          execution_timeout=timedelta(hours=2, minutes=10), max_active_tis_per_dag=1)
+    def parse_documents(pointer):
+        from airflow.exceptions import AirflowFailException, AirflowSkipException
+
+        if 'parse_mode' not in (get_current_context()['dag_run'].conf or {}):
+            raise AirflowSkipException('Set parse_mode to sample or full to enable P3-05.')
+        from orchestration.pipeline import ParseExecutionFailed, run_parse_documents
+        try:
+            return run_parse_documents(pointer, _spark_environment())
+        except ParseExecutionFailed as error:
+            raise AirflowFailException(str(error)) from None
+
     prepared = prepare_silver(download_ingestion(plan_ingestion(pin_source(prepare()))))
     reconciled = reconcile_documents(normalize_metadata(source_lineage(source_profile(prepared))))
-    resolve_relationships(reconciled)
+    parse_documents(resolve_relationships(reconciled))

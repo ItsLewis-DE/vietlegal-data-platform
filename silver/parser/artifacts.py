@@ -3,7 +3,7 @@
 import hashlib
 
 from silver.identity import identity_hash
-from silver.parser import html_blocks, legal_structure, legal_tables, spans
+from silver.parser import legal_structure, legal_tables, spans
 
 # Bump this version whenever a change can affect the full parser output.
 PARSER_VERSION = '1.0.0'
@@ -87,6 +87,9 @@ def parse_document(document: dict, context: dict, parser_spec: dict) -> dict:
     
     if parser_spec != make_parser_spec():
         raise ValueError('Parser spec does not match the current parser version')
+    # Airflow builds the spec without loading Spark's HTML dependency.
+    from silver.parser import html_blocks
+
     spec_hash = parser_spec['parser_spec_hash']
     artifact_id = make_parse_artifact_id(key, html_hash, spec_hash) 
     try:

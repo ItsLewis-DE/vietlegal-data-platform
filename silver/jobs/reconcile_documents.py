@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from bronze.storage import Storage
 from silver.checks import (
-    ReconcileFailure, check_locators, check_occurrences, check_same_rows, check_source_schema, check_unique_ids,
+    ReconcileFailure, check_locators, check_occurrences, check_same_rows, check_source_schema,
 )
 from silver.jobs.lineage import dataset_evidence
 from silver.lineage import LineageFailure

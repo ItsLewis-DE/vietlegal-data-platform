@@ -64,6 +64,16 @@ def run_relationships_container(pointer: dict, store: Storage, environment: dict
     )
 
 
+def run_parse_container(pointer: dict, store: Storage, environment: dict[str, str]) -> dict:
+    from silver.parse_report import CONTAINER_PREFIX, JOB_PATH, STAGE_LABEL, load_request as load_parse_request
+
+    return _run_stage_container(
+        pointer, store, environment, request_loader=load_parse_request, request_field='parse_request_ref',
+        job_path=JOB_PATH, prefix=CONTAINER_PREFIX, stage_label=STAGE_LABEL,
+        client_factory=None, timeout=7200, poll_interval=2, clock=time.monotonic, sleep=time.sleep,
+    )
+
+
 def _run_stage_container(
     pointer: dict, store: Storage, environment: dict[str, str], *,
     request_loader: Callable, request_field: str, job_path: str, prefix: str, stage_label: str,
@@ -120,11 +130,19 @@ def _run_stage_container(
         except NotFound:
             if receipt is not None:
                 raise RuntimeError('Recorded stage container is missing; outcome is unknown') from None
+            options = {}
+            if stage_label == 'parse-documents' and request['config']['parse_mode'] == 'sample':
+                from docker.types import Mount
+                from silver.parse_report import MANIFEST_DIR
+
+                # Docker resolves the source on the host, outside the scheduler container.
+                options['mounts'] = [Mount(target=MANIFEST_DIR, source=os.environ['RAG_MANIFEST_HOST_DIR'],
+                                           type='bind', read_only=True)]
             container = client.containers.create(
                 image=request['spark_image'], command=command, name=name,
                 labels=labels, environment=environment,
                 network=os.getenv('RAG_DOCKER_NETWORK', 'rag-office_default'),
-                mem_limit='2g', nano_cpus=2_000_000_000, detach=True,
+                mem_limit='2g', nano_cpus=2_000_000_000, detach=True, **options,
             )
         container.reload()
         config = container.attrs['Config']

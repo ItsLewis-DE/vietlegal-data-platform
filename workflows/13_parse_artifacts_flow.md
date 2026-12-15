@@ -3,7 +3,7 @@
 ## 1. Overview
 
 - **Purpose** · Từ một dòng `documents`, tạo bản ghi cho build hiện tại và gắn vị trí vào kết quả parse. Ví dụ, từ ô có giá trị `100` có thể tìm lại đúng chữ `100` trong văn bản, kể cả khi số đó xuất hiện nhiều lần.
-- **Trigger** · Bên gọi truyền một dòng đã [đối soát ở P2-04](07_reconcile_documents_flow.md). Hiện [test](../tests/test_parse_artifacts.py#L16) gọi hàm trực tiếp. [P3-04](../docs/implementation-roadmap.md#L99) chưa có task Airflow hay Spark job riêng.
+- **Trigger** · Bên gọi truyền một dòng đã [đối soát ở P2-04](07_reconcile_documents_flow.md). Trong [P3-05](14_parse_documents_flow.md), Spark gọi hàm này cho từng dòng trong partition.
 - **Entry Point** · Bên gọi chuẩn bị `parser_spec = make_parser_spec()` rồi gọi [`parse_document(document, context, parser_spec)`](../silver/parser/artifacts.py#L67) cho từng văn bản.
 - **Input** · `document` chứa ID, HTML, trạng thái ghép và hai locator nguồn. `context` cho biết nguồn, build và snapshot. `parser_spec` mô tả phiên bản parser đang chạy.
 - **Output** · Một dict có hai key. `build_document` ghi nhận kết quả xử lý của dòng này. `parse_artifact` chứa nội dung đã phân tích khi thành công, còn lại là `None`. Hàm trả dữ liệu trong bộ nhớ, chưa đọc hoặc ghi Parquet, MinIO hay PostgreSQL.
@@ -29,53 +29,6 @@ flowchart TD
     K --> M["Trả build_document và parse_artifact cùng parse_artifact_id"]
 ```
 
-## 3. Execution Trace
-
-| Step | Function | File path | Responsibility |
-| --- | --- | --- | --- |
-| 01 | `make_parser_spec()` | [artifacts.py](../silver/parser/artifacts.py#L12) | Lấy phiên bản thủ công và tính mã băm từ phiên bản đó. |
-| 02 | `parse_document()` → `make_document_key()`, `make_document_version_id()` | [Điểm vào](../silver/parser/artifacts.py#L67) · [Khóa](../silver/parser/artifacts.py#L20) · [Phiên bản](../silver/parser/artifacts.py#L29) | Giữ số 0 đầu ID, tính SHA-256 của HTML gốc mã hóa UTF-8 nếu có và lập bản ghi build trước khi xét bỏ qua. |
-| 03 | `make_parser_spec()` → `make_parse_artifact_id()` | [Điều kiện](../silver/parser/artifacts.py#L88) · [ID artifact](../silver/parser/artifacts.py#L41) | Chỉ kiểm tra spec và tính ID artifact khi trạng thái là `matched` và HTML có nội dung. |
-| 04 | `parse_html_blocks()` → `_parse_content()` | [html_blocks.py](../silver/parser/html_blocks.py#L177) · [artifacts.py](../silver/parser/artifacts.py#L50) | Chuyển HTML thành các block theo thứ tự DOM. Chỉ chuyển tiếp nếu parser trả `parsed`. |
-| 05 | `build_legal_structure()` → `extract_legal_tables()` | [legal_structure.py](../silver/parser/legal_structure.py#L179) · [legal_tables.py](../silver/parser/legal_tables.py#L203) | Xác định điều, khoản, chỗ nhắc đến điều khác và chủ sở hữu từng bảng. |
-| 06 | `build_normalized_text()` → `visit()`, `append()`, `_span()` | [spans.py](../silver/parser/spans.py#L13) | Duyệt cây block, ghép chữ, lưu khoảng ký tự trên block và lập chỉ mục tra cứu. |
-| 07 | `attach_structure_spans()` → `attach_table_spans()` | [Cấu trúc](../silver/parser/spans.py#L85) · [Bảng](../silver/parser/spans.py#L124) | Gắn vị trí cho từng đối tượng. Cắt lại chữ của từng mention và ô để so với nội dung đã trích. |
-| 08 | `parse_document()` | [Trả kết quả](../silver/parser/artifacts.py#L105) | Đặt `parse_status = parsed`, ghi ID artifact vào bản ghi build và trả cả hai dict. |
-
-## 4. Data Flow
-
-| Function | Input | Output | Transformation |
-| --- | --- | --- | --- |
-| `make_parser_spec()` | `PARSER_VERSION` trong `artifacts.py` | `parser_spec` | Trả về `pipeline_version` và `parser_spec_hash`. |
-| `parse_document()` | `document`, `context`, `parser_spec` | `build_document`, `parse_artifact` | Tách thông tin của lần build khỏi nội dung parse. |
-| `build_normalized_text()` | `parsed['blocks']` | `normalized_text`, `index` | Gắn `source_spans` trực tiếp vào block. Chỉ mục tạm dùng khóa `(order, child_path)` để tìm block và các khoảng của từng dòng. |
-| `_resolve()` · `_source_spans()` | Chỉ mục và vị trí nguồn | Block, dòng hoặc khoảng ký tự | [Tìm đúng block và kiểm tra DOM](../silver/parser/spans.py#L58), sau đó đổi vị trí trong dòng thành vị trí trong toàn văn bản. |
-| `_cell_spans()` · `_check_text()` | Block ô, text và các khoảng | Các khoảng của ô, hoặc lỗi nếu chữ lệch | [Bỏ qua bảng lồng khi lấy chữ ô cha](../silver/parser/spans.py#L115). [Ghép các lát cắt bằng xuống dòng](../silver/parser/spans.py#L79) để kiểm tra ô và mention. |
-
-### Các key đầu vào
-
-- **`document`** · `id` dạng chuỗi, `content_status`, `content_html`, `metadata_locator`, `content_locator`. Phiên bản văn bản cần `metadata_locator.row_hash` và `metadata_locator.row_hash_version`. Khi thiếu content, `content_locator` có thể là `None`.
-- **`context`** · `namespace` là repo ID nguồn, `silver_build_id`, `snapshot_id`. Bên gọi truyền dict này trực tiếp.
-- **`parser_spec`** · Khi thay đổi code, cấu hình hoặc thư viện có thể ảnh hưởng kết quả parse, tăng [`PARSER_VERSION` trong artifacts.py](../silver/parser/artifacts.py#L9), ví dụ từ `1.0.0` lên `1.0.1`. Artifact lưu giá trị này ở `pipeline_version`. Trường `parser_version` vẫn chỉ phiên bản của `html_blocks.py`. Hệ thống không tự phát hiện thay đổi code hay thư viện.
-
-### Phân biệt các ID
-
-| Trường | Tạo từ | Ví dụ về thay đổi |
-| --- | --- | --- |
-| `document_key` | `namespace` và `id` gốc | `repo:00123` khác `repo:123`. |
-| `document_version_id` | Khóa văn bản, hash và phiên bản hash metadata, trạng thái content, hash HTML | Chỉ đổi hash metadata thì phiên bản văn bản đổi. |
-| `parse_artifact_id` | Khóa văn bản, hash HTML gốc, hash spec | Chỉ đổi metadata thì ID này giữ nguyên. Đổi HTML gốc hoặc dùng phiên bản parser mới với spec tương ứng thì ID đổi. |
-| `node['id']` | ID cục bộ như `c1:n1`, dùng kèm `parse_artifact_id` khi tra cứu giữa nhiều artifact | Hai node cùng tên “Điều 1” ở hai component có ID cục bộ khác nhau nên có ID khác nhau. |
-
-Chỉ đổi build, snapshot hoặc đường dẫn Bronze thì các ID trên giữ nguyên nếu các đầu vào tính ID vẫn như cũ. [Test định danh](../tests/test_parse_artifacts.py#L31) kiểm tra trường hợp này. Hiện hàm vẫn chạy parser cho dòng đủ điều kiện. Việc tra cứu artifact đã lưu thuộc [P5-02](../docs/implementation-roadmap.md#L175).
-
-### Đọc source_spans
-
-- Mỗi khoảng `{"start": 13, "end": 19}` tương ứng `normalized_text[13:19]`. Đếm ký tự Unicode từ 0, lấy đến trước vị trí 19. `dom_path` chỉ vị trí trong cây HTML, còn khoảng ký tự dùng trên chuỗi đã ghép.
-- Giữa các block cấp ngoài và giữa các phần tử con thông thường có `\n`. Giữa các ô cùng hàng có `\t`. Ô rỗng vẫn giữ vị trí. Chữ của ô gộp chỉ xuất hiện một lần.
-- Với một dòng, [`_source_spans()`](../silver/parser/spans.py#L65) ưu tiên `match_start/end` của mention, rồi đến `line_start/end` của đoạn, mặc định lấy cả dòng. Số dòng bắt đầu từ 1. Thiếu `line` thì dùng khoảng của cả block.
-- Node thường giữ nguồn trực tiếp. Component gom thêm nguồn từ các node của nó. `replacement_quote` gom thêm nguồn của các node bên trong đoạn trích. Một ô chứa “Trước”, bảng con, “Sau” có hai khoảng chữ riêng cho ô cha. Bảng con có khoảng riêng. [Test bảng lồng](../tests/test_parse_artifacts.py#L104)
-
 ### Các key đầu ra
 
 | Đối tượng | Key |
@@ -85,60 +38,207 @@ Chỉ đổi build, snapshot hoặc đường dẫn Bronze thì các ID trên gi
 | Vị trí trong artifact | Block, component, node, từng ref trong `sources`, mention, bảng và ô có `source_spans` là danh sách các cặp `start`, `end`. |
 | Liên kết trong artifact | Node giữ `id` và `parent_id`. Cha có thể là component hoặc node. Mention dùng `source_node_id` và bảng dùng `owner_node_id` để tham chiếu ID cục bộ của node. |
 
-### Example Data
+<details>
+<summary>Xem toàn bộ JSON trả về, gồm cả blocks, nodes, mentions và tables</summary>
 
-Ví dụ rút gọn hai locator đầu vào như trong test. Văn bản có một điều, một lần nhắc đến Điều 5 và một bảng phí.
-
-```python
-from silver.parser.artifacts import make_parser_spec, parse_document
-
-document = {
-    'id': '00123', 'content_status': 'matched',
-    'content_html': ('<p>Điều 1. Theo Điều 5.</p>'
-                     '<table><tr><th>Phí</th></tr><tr><td>100</td></tr></table>'),
-    'metadata_locator': {'row_hash': 'M1', 'row_hash_version': 'v1'},
-    'content_locator': {'bronze_run_id': 'R1'},
+```json
+{
+  "build_document": {
+    "silver_build_id": "B1",
+    "snapshot_id": "S1",
+    "document_key": "repo:00123",
+    "document_version_id": "83830a188dfe8b0606c1a97f48f2b107bc59f04de2443a0089c25d048bd610f0",
+    "content_status": "matched",
+    "metadata_locator": {"row_hash": "M1", "row_hash_version": "v1"},
+    "content_locator": {"row_hash": "C1", "row_hash_version": "v1"},
+    "parse_artifact_id": "d62b5df57d09e981a9e914aab89937bcd0e9b342990f743ff34cd7032e868f71",
+    "parse_status": "parsed",
+    "error_code": null
+  },
+  "parse_artifact": {
+    "document_key": "repo:00123",
+    "parse_artifact_id": "d62b5df57d09e981a9e914aab89937bcd0e9b342990f743ff34cd7032e868f71",
+    "html_hash": "6fc648e5a3a7bb3b0a0c23142776b56c36303e7caaf4eef7b560e17874b32475",
+    "pipeline_version": "1.0.0",
+    "parser_spec_hash": "3f59133c408c6f05dc05ce76ef6d6fd1f35db58da9111769ce652a0be1312bb9",
+    "status": "parsed",
+    "structure_status": "structured",
+    "parser_version": "legal-html-blocks-v2",
+    "structure_version": "legal-structure-v2",
+    "table_version": "legal-tables-v2",
+    "span_version": "legal-spans-v1",
+    "normalized_text": "Điều 1. Theo Điều 5.\nPhí\n100",
+    "blocks": [
+      {
+        "order": 1,
+        "type": "paragraph",
+        "tag": "p",
+        "dom_path": "/html/body/p",
+        "text": "Điều 1. Theo Điều 5.",
+        "source_spans": [{"start": 0, "end": 20}]
+      },
+      {
+        "order": 2,
+        "type": "table",
+        "tag": "table",
+        "dom_path": "/html/body/table",
+        "attributes": {},
+        "blocks": [
+          {
+            "type": "table_row",
+            "tag": "tr",
+            "dom_path": "/html/body/table/tr[1]",
+            "attributes": {},
+            "blocks": [
+              {
+                "type": "table_cell",
+                "tag": "th",
+                "dom_path": "/html/body/table/tr[1]/th",
+                "attributes": {},
+                "blocks": [
+                  {
+                    "type": "paragraph",
+                    "tag": "th",
+                    "dom_path": "/html/body/table/tr[1]/th",
+                    "text": "Phí",
+                    "source_spans": [{"start": 21, "end": 24}]
+                  }
+                ],
+                "source_spans": [{"start": 21, "end": 24}]
+              }
+            ],
+            "source_spans": [{"start": 21, "end": 24}]
+          },
+          {
+            "type": "table_row",
+            "tag": "tr",
+            "dom_path": "/html/body/table/tr[2]",
+            "attributes": {},
+            "blocks": [
+              {
+                "type": "table_cell",
+                "tag": "td",
+                "dom_path": "/html/body/table/tr[2]/td",
+                "attributes": {},
+                "blocks": [
+                  {
+                    "type": "paragraph",
+                    "tag": "td",
+                    "dom_path": "/html/body/table/tr[2]/td",
+                    "text": "100",
+                    "source_spans": [{"start": 25, "end": 28}]
+                  }
+                ],
+                "source_spans": [{"start": 25, "end": 28}]
+              }
+            ],
+            "source_spans": [{"start": 25, "end": 28}]
+          }
+        ],
+        "table_role": "data",
+        "source_spans": [{"start": 21, "end": 28}]
+      }
+    ],
+    "components": [
+      {
+        "id": "c1",
+        "type": "document",
+        "title": "",
+        "sources": [],
+        "source_spans": [{"start": 0, "end": 20}, {"start": 21, "end": 28}]
+      }
+    ],
+    "nodes": [
+      {
+        "id": "c1:n1",
+        "component_id": "c1",
+        "parent_id": "c1",
+        "type": "article",
+        "label": "Điều 1",
+        "block": 1,
+        "dom_path": "/html/body/p",
+        "line": 1,
+        "sources": [
+          {"block": 1, "dom_path": "/html/body/p", "line": 1, "source_spans": [{"start": 0, "end": 20}]},
+          {
+            "block": 2,
+            "dom_path": "/html/body/table",
+            "role": "data",
+            "source_spans": [{"start": 21, "end": 28}]
+          }
+        ],
+        "source_spans": [{"start": 0, "end": 20}, {"start": 21, "end": 28}]
+      }
+    ],
+    "mentions": [
+      {
+        "id": "m1",
+        "source_node_id": "c1:n1",
+        "component_id": "c1",
+        "block": 1,
+        "dom_path": "/html/body/p",
+        "line": 1,
+        "text": "Điều 5",
+        "match_start": 13,
+        "match_end": 19,
+        "article": "5",
+        "clause": null,
+        "point": null,
+        "role": "reference",
+        "source_spans": [{"start": 13, "end": 19}]
+      }
+    ],
+    "tables": [
+      {
+        "component_id": "c1",
+        "owner_node_id": "c1:n1",
+        "caption": null,
+        "caption_source": null,
+        "unit": null,
+        "unit_source": null,
+        "table_block": 2,
+        "child_path": [],
+        "dom_path": "/html/body/table",
+        "header_rows": [0],
+        "header_row_count": 1,
+        "columns": [{"col": 0, "column_headers": ["Phí"], "unit": null, "unit_source": null}],
+        "cells": [
+          {
+            "row": 0,
+            "col": 0,
+            "rowspan": 1,
+            "colspan": 1,
+            "child_path": [0, 0],
+            "dom_path": "/html/body/table/tr[1]/th",
+            "tag": "th",
+            "text": "Phí",
+            "role": "header",
+            "source_spans": [{"start": 21, "end": 24}]
+          },
+          {
+            "row": 1,
+            "col": 0,
+            "rowspan": 1,
+            "colspan": 1,
+            "child_path": [1, 0],
+            "dom_path": "/html/body/table/tr[2]/td",
+            "tag": "td",
+            "text": "100",
+            "role": "data",
+            "row_group": null,
+            "row_label": "100",
+            "column_headers": ["Phí"],
+            "unit": null,
+            "unit_source": null,
+            "source_spans": [{"start": 25, "end": 28}]
+          }
+        ],
+        "source_spans": [{"start": 21, "end": 28}]
+      }
+    ],
+    "warnings": []
+  }
 }
-context = {'namespace': 'repo', 'silver_build_id': 'B1', 'snapshot_id': 'S1'}
-result = parse_document(document, context, make_parser_spec())
-build = result['build_document']
-artifact = result['parse_artifact']
-text = artifact['normalized_text']
-mention = artifact['mentions'][0]
-cell = artifact['tables'][0]['cells'][1]
 ```
 
-| Giá trị lấy từ kết quả | Kết quả |
-| --- | --- |
-| `build['document_key']` | `'repo:00123'` |
-| `build['parse_status']`, `artifact['structure_status']` | `'parsed'`, `'structured'` |
-| `build['parse_artifact_id'] == artifact['parse_artifact_id']` | `True` |
-| `text` | `'Điều 1. Theo Điều 5.\nPhí\n100'` |
-| `mention['source_spans']` | `[{'start': 13, 'end': 19}]` → `text[13:19]` lấy được `'Điều 5'` |
-| `cell['child_path']`, `cell['source_spans']` | `[1, 0]`, `[{'start': 25, 'end': 28}]` → `text[25:28]` lấy được `'100'` |
-| `mention['source_node_id']`, `artifact['tables'][0]['owner_node_id']` | Cả hai là `'c1:n1'` vì lời dẫn và bảng đều nằm trong Điều 1. |
-
-## 6. Error Handling
-
-```mermaid
-flowchart TD
-    A["parse_document"] --> B{"Khóa nguồn và dữ liệu đầu vào hợp lệ?"}
-    B -->|Namespace hoặc ID sai| V["Ném ValueError về bên gọi"]
-    B -->|Thiếu key hoặc lỗi ngoài các nhánh đã bắt| U["Ngoại lệ truyền về bên gọi"]
-    B -->|Có| C{"content_status là matched?"}
-    C -->|Không| D["skipped · content_status viết hoa"]
-    C -->|Có| E{"HTML là None, rỗng hoặc chỉ có khoảng trắng?"}
-    E -->|Có| F["skipped · EMPTY_HTML"]
-    E -->|Không| G{"Spec trùng runtime?"}
-    G -->|Không| V
-    G -->|Có| H["Chạy parser và xử lý nội dung"]
-    H -->|HTML parser trả lỗi| I["failed · HTML_PARSE_ERROR hoặc NO_CONTENT_BLOCKS"]
-    H -->|SpanError| J["failed · INVALID_SOURCE_SPAN"]
-    H -->|RecursionError| K["failed · HTML_NESTING_TOO_DEEP"]
-    H -->|Thành công, có thể kèm warnings| L["parsed · structured hoặc blocks_only"]
-    D --> M["Giữ build_document, parse_artifact_id và parse_artifact đều None"]
-    F --> M
-    I --> M
-    J --> M
-    K --> M
-```
+</details>

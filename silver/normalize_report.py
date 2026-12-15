@@ -47,7 +47,7 @@ def _is_hash(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
 
 
-def check_dataset(dataset: dict, prefix: str) -> None:
+def check_dataset(dataset: dict, prefix: str, *, shard_count: int | None = None) -> None:
     if (not isinstance(dataset, dict) or dataset.get('prefix') != prefix
             or type(dataset.get('row_count')) is not int or dataset['row_count'] < 0
             or not isinstance(dataset.get('schema'), dict)
@@ -59,6 +59,11 @@ def check_dataset(dataset: dict, prefix: str) -> None:
         ref = item['ref']
         relative = ref.removeprefix(prefix)
         parts = urlsplit(ref)
+        if shard_count is not None:
+            match = re.fullmatch(r'shard_id=(0|[1-9][0-9]*)/([^/]+\.parquet)', relative)
+            if not match or int(match[1]) >= shard_count:
+                raise ValueError('Invalid Parquet shard location')
+            relative = match[2]
         if (not ref.startswith(prefix) or '/' in relative or not relative.endswith('.parquet')
                 or parts.query or parts.fragment or ref in seen
                 or type(item.get('size_bytes')) is not int or item['size_bytes'] < 1

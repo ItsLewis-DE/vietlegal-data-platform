@@ -168,6 +168,8 @@ services:
       - "${DOCKER_GID:?Run python3 scripts/setup-local-env.py}"
     environment:
       <<: *airflow-environment
+      RAG_MANIFEST_HOST_DIR: ${RAG_MANIFEST_HOST_DIR:-${PWD}/evaluation/manifests}
+      RAG_MANIFEST_DIR: /opt/rag-office/manifests
       CATALOG_DB_HOST: postgres
       CATALOG_DB_PORT: "5432"
       SILVER_DB_PASSWORD: ${SILVER_DB_PASSWORD:?Set SILVER_DB_PASSWORD in .env}
@@ -179,6 +181,7 @@ services:
       - airflow-state:/opt/airflow/state
       - airflow-logs:/opt/airflow/logs
       - ./orchestration/dags:/opt/airflow/dags:ro
+      - ${RAG_MANIFEST_HOST_DIR:-${PWD}/evaluation/manifests}:/opt/rag-office/manifests:ro
       - /var/run/docker.sock:/var/run/docker.sock
     command: ["scheduler"]
     healthcheck:

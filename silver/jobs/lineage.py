@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -12,7 +13,8 @@ if TYPE_CHECKING:
     from pyspark.sql import DataFrame, SparkSession
 
 
-def dataset_evidence(store: Storage, ref: str, df: DataFrame, row_count: int) -> dict:
+def dataset_evidence(store: Storage, ref: str, df: DataFrame, row_count: int, *,
+                     sharded: bool = False) -> dict:
     """LIST only the attempt's output, never use prefix discovery to select inputs."""
     parts = urlsplit(ref)
     prefix = parts.path.removeprefix('/')
@@ -20,7 +22,10 @@ def dataset_evidence(store: Storage, ref: str, df: DataFrame, row_count: int) ->
     for page in store.client.get_paginator('list_objects_v2').paginate(Bucket=store.bucket, Prefix=prefix):
         for item in page.get('Contents', []):
             relative = item['Key'].removeprefix(prefix)
-            if not relative.endswith('.parquet') or '/' in relative:
+            if sharded:
+                if not re.fullmatch(r'shard_id=[0-9]+/[^/]+\.parquet', relative):
+                    continue
+            elif not relative.endswith('.parquet') or '/' in relative:
                 continue
             digest, size = hashlib.sha256(), 0
             for chunk in store.iter_bytes(item['Key']):
