@@ -129,9 +129,9 @@ with DAG(
 
     # Parsing is optional. A failed upstream must still block publication.
     @task(trigger_rule='none_failed_min_one_success')
-    def publish_silver(prepared, relationships, parsed):
+    def publish_silver(prepared, parsed):
         from orchestration.pipeline import publish_silver as publish
-        return publish(prepared, relationships, parsed)
+        return publish(prepared, parsed)
 
     prepared = prepare_silver(download_ingestion(plan_ingestion(pin_source(prepare()))))
     route = silver_path(prepared)
