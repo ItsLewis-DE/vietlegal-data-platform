@@ -1,4 +1,5 @@
 from dataclasses import asdict
+from functools import partial
 import hashlib
 from importlib.metadata import version
 import json
@@ -23,7 +24,7 @@ from orchestration.spark_adapter import (
     run_lineage_container, run_normalize_container, run_profile_container, run_reconcile_container,
     run_parse_container, run_relationships_container,
 )
-from silver import lineage_report, normalize_report, parse_report, reconcile_report, relationship_report
+from silver import lineage_report, manifest, normalize_report, parse_report, reconcile_report, relationship_report
 from silver.lineage import settings as lineage_settings
 from silver.jobs.profile import settings as profile_settings
 from silver.normalize import REQUEST_STAGE as NORMALIZE_REQUEST_STAGE, STAGE as NORMALIZE_STAGE
@@ -224,6 +225,7 @@ def prepare_build(pointer: dict) -> dict:
         'catalog': 'silver/builds.py',
         'stage_catalog': 'silver/stage_attempts.py',
         'lookup': 'silver/lookup.py',
+        'manifest': 'silver/manifest.py',
         'orchestration': 'orchestration/pipeline.py',
     }
     parse_enabled = 'parse_mode' in context['settings']
@@ -289,17 +291,16 @@ def prepare_build(pointer: dict) -> dict:
     if json.loads(saved_raw) != request:
         raise ValueError('Persisted build request changed while preparing the execution')
 
+    silver = Storage(requests.store.client, bucket=request['silver_bucket'])
     decision = lookup_build(
         download_result=result, source_plan=source_plan, source_files=source_files,
         config=config, dependencies=dependencies, execution_id=execution_id,
         catalog=BuildCatalog(connect_catalog), read_bytes=lambda ref: read_uri(bronze, ref),
         airflow_dag_run_id=request['airflow_dag_run_id'], output_prefix=request['output_prefix'],
-        max_attempts=max_attempts, verify_manifest=None,
+        max_attempts=max_attempts, verify_manifest=partial(manifest.verify_manifest, silver),
     ) #Cập nhật thông tin vào postgres
     execution = decision['execution']
-    if execution['status'] != 'RUNNING':
-        raise InvalidTransition('Build execution has finished; preparation cannot restart it')
-    return {
+    prepared = {
         'request_root': context['request_root'], 'bronze_run_id': context['bronze_run_id'],
         'airflow_dag_run_id': context['airflow_dag_run_id'],
         'silver_build_id': spec.silver_build_id, 'execution_id': execution_id,
@@ -308,6 +309,12 @@ def prepare_build(pointer: dict) -> dict:
         'decision': decision['decision'], 'execution_status': execution['status'],
         'pipeline_status': 'BUILD_PREPARED',
     }
+    # A lost response can yield EXISTING for either a reused or a completed run.
+    if execution['status'] in ('REUSED', 'SUCCEEDED'):
+        return _published_pointer(prepared, execution)
+    if execution['status'] != 'RUNNING':
+        raise InvalidTransition('Build execution has finished; preparation cannot restart it')
+    return prepared
 
 
 def prepare_profile_attempt(pointer: dict) -> dict:
@@ -493,7 +500,7 @@ def _lineage_build(store: Storage, pointer: dict) -> dict:
     build = json.loads(raw)
     if (hashlib.sha256(raw).hexdigest() != pointer['build_request_sha256']
             or any(build[key] != pointer[key] for key in ('silver_build_id', 'execution_id'))):
-        raise ValueError('Lineage build request differs from the prepared execution')
+        raise ValueError('Silver build request differs from the prepared execution')
     return build
 
 
@@ -995,3 +1002,30 @@ def run_parse_documents(pointer: dict, environment: dict[str, str]) -> dict:
         **prepared, 'parse_status': 'SUCCEEDED', 'parse_completion_ref': attempt['checkpoint_ref'],
         'parse_completion_sha256': attempt['checkpoint_sha256'], 'pipeline_status': 'PARSE_DOCUMENTS_COMPLETE',
     }
+
+
+def _published_pointer(prepared: dict, execution: dict) -> dict:
+    return {
+        **prepared, 'execution_status': execution['status'],
+        'silver_manifest_ref': execution['silver_manifest_ref'],
+        'silver_manifest_sha256': execution['silver_manifest_sha256'],
+        'pipeline_status': 'SILVER_PUBLISHED',
+    }
+
+
+def publish_silver(prepared: dict, parsed: dict | None) -> dict:
+    """Join fresh and reused builds. Only a producer writes the manifest."""
+    if prepared['execution_status'] in ('REUSED', 'SUCCEEDED'):
+        return prepared
+
+    _, requests = stores()
+    build = _lineage_build(requests.store, prepared)
+    if not parsed or parsed['build_request_sha256'] != prepared['build_request_sha256']:
+        raise InvalidTransition('Missing Silver output parsed for this build request')
+    silver = Storage(requests.store.client, bucket=build['silver_bucket'])
+    artifact = manifest.publish_manifest(requests.store, silver, build, parsed)
+    execution = BuildCatalog(connect_catalog).succeed(
+        build['execution_id'], manifest_ref=artifact['ref'], manifest_sha256=artifact['sha256'],
+        verify_manifest=partial(manifest.verify_manifest, silver),
+    )
+    return _published_pointer(prepared, execution)

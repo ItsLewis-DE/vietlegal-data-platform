@@ -263,10 +263,8 @@ class BuildCatalog:
     ) -> dict:
         """Record a published result only after the caller's verifier approves it.
 
-        The verifier receives (build_row, manifest_ref, manifest_sha256). It must
-        read/verify the manifest, its build identity, checks and referenced
-        outputs and return True, or raise/return False. P1-04 does not define a
-        production Silver manifest format or implement its publisher/verifier.
+        The verifier checks the manifest bytes and producing build identity.
+        Each stage owns verification of the datasets listed in its checkpoint.
         Verification runs on repeated calls too; an exception rolls back SQL.
         A crash after publication but before this call can retry this same call.
         """

@@ -119,7 +119,85 @@ flowchart TD
 
 ### Pointer trả qua XCom
 
-[Airflow giữ pointer của P2-05](../orchestration/pipeline.py#L978), lưu ID lượt cũ vào `relationships_stage_attempt_id`, cập nhật `stage_attempt_id`, `attempt_no`, `spark_image` cho P3-05 và trả thêm `parse_request_ref`, `parse_request_sha256`, `parse_completion_ref`, `parse_completion_sha256`, `parse_status = SUCCEEDED`, `pipeline_status = PARSE_DOCUMENTS_COMPLETE`.
+Khi P3-05 thành công trên nhánh chạy các stage Silver, `run_parse_documents()` giữ các trường từ pointer P2-05, cập nhật thông tin của lượt hiện tại và thêm tham chiếu P3-05. Pointer có các trường sau. [Chuẩn bị pointer](../orchestration/pipeline.py#L984) · [Trả pointer](../orchestration/pipeline.py#L1001)
+
+| Nhóm | Trường | Ý nghĩa |
+| --- | --- | --- |
+| DAG và Bronze | `request_root`, `bronze_run_id`, `airflow_dag_run_id` | Xác định context của DAG run và lần chạy Bronze. |
+| Silver build | `silver_build_id`, `execution_id`, `build_request_ref`, `build_request_sha256`, `decision`, `execution_status` | Xác định build, execution, yêu cầu build và quyết định khi chuẩn bị Silver. |
+| Lượt P3-05 hiện tại | `stage_attempt_id`, `attempt_no`, `spark_image` | ID, số thứ tự lượt parse và image Spark được chọn. |
+| PROFILE | `profile_status`, `profile_request_ref`, `profile_request_sha256`, `profile_completion_ref`, `profile_completion_sha256`, `profile_stage_attempt_id`, `profile_attempt_no` | Trạng thái, request, checkpoint và ID lượt PROFILE được giữ lại từ các task trước. |
+| LINEAGE | `lineage_status`, `lineage_request_ref`, `lineage_request_sha256`, `lineage_completion_ref`, `lineage_completion_sha256`, `lineage_stage_attempt_id` | Thông tin lượt LINEAGE được giữ lại để truy vết. |
+| NORMALIZE | `normalize_status`, `normalize_request_ref`, `normalize_request_sha256`, `normalize_completion_ref`, `normalize_completion_sha256`, `normalize_stage_attempt_id` | Thông tin lượt chuẩn hóa metadata. |
+| RECONCILE | `reconcile_status`, `reconcile_request_ref`, `reconcile_request_sha256`, `reconcile_completion_ref`, `reconcile_completion_sha256`, `reconcile_stage_attempt_id` | Thông tin lượt đối soát, được P3-05 dùng để xác định checkpoint `documents`. |
+| RESOLVE RELATIONSHIPS | `relationships_status`, `relationships_request_ref`, `relationships_request_sha256`, `relationships_completion_ref`, `relationships_completion_sha256`, `relationships_stage_attempt_id` | Thông tin P2-05. ID lượt quan hệ được lưu vào `relationships_stage_attempt_id` trước khi `stage_attempt_id` được thay bằng ID lượt parse. |
+| PARSE DOCUMENTS | `parse_status`, `parse_request_ref`, `parse_request_sha256`, `parse_completion_ref`, `parse_completion_sha256`, `pipeline_status` | `parse_status = SUCCEEDED`, `pipeline_status = PARSE_DOCUMENTS_COMPLETE`. Các trường còn lại trỏ đến request và checkpoint của lượt parse. |
+
+`attempt_no` là số lượt **P3-05**, vì mỗi task ghi đè trường này. ID lượt của các stage trước được giữ trong các trường có tên stage. Riêng PROFILE còn có `profile_attempt_no`.
+
+Các URI và SHA-256 là tham chiếu đến hồ sơ trên MinIO. Pointer không chứa trực tiếp `snapshot_id`, danh sách file Parquet, các dòng document hay artifact. `snapshot_id` được đọc từ build request. Bảng trên mô tả pointer khi task parse thực sự chạy và thành công. Nếu task bị Airflow bỏ qua hoặc DAG đi nhánh build đã công bố thì không có pointer thành công P3-05 này. [Pointer khởi tạo Silver](../orchestration/pipeline.py#L303) · [Pointer sau LINEAGE](../orchestration/pipeline.py#L556) · [Pointer sau P2-05](../orchestration/pipeline.py#L911)
+
+#### Ví dụ đầy đủ pointer trả về
+
+Ví dụ dưới đây minh họa một lượt P3-05 thành công, lần thử đầu tiên. Các UUID, URI và hash được tạo để minh họa, không trỏ đến dữ liệu chạy thật. Hash trong ví dụ có đủ 64 ký tự hex để dễ nhận biết định dạng.
+
+```json
+{
+  "request_root": "orchestration/acb8f0fee54ce85c4fb2430a6c92a514ec7f17b94aedf03744168087df11b810",
+  "bronze_run_id": "airflow-acb8f0fee54ce85c4fb2430a6c92a514",
+  "airflow_dag_run_id": "manual__2026-12-16T10:00:00+00:00",
+  "silver_build_id": "25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629",
+  "execution_id": "11111111-1111-4111-8111-111111111111",
+  "build_request_ref": "s3://ops/orchestration/acb8f0fee54ce85c4fb2430a6c92a514ec7f17b94aedf03744168087df11b810/silver/build-request.json",
+  "build_request_sha256": "25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629",
+  "decision": "BUILD",
+  "execution_status": "RUNNING",
+  "pipeline_status": "PARSE_DOCUMENTS_COMPLETE",
+  "stage_attempt_id": "00000006-2222-4222-8222-222222222222",
+  "attempt_no": 1,
+  "spark_image": "rag-office-spark:4.1.1",
+  "profile_status": "SUCCEEDED",
+  "profile_request_ref": "s3://ops/silver-profile/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000001-2222-4222-8222-222222222222/request.json",
+  "profile_request_sha256": "966c0b6e3bf86b9c522e932629826e39b50a2946fb6b78b04acc449a218a4741",
+  "profile_completion_ref": "s3://ops/silver-profile/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000001-2222-4222-8222-222222222222/completion.json",
+  "profile_completion_sha256": "d6670178bd0d1a03de631d6c6b19a3c632284d89a1535ae4462d1dd29dc16ed7",
+  "profile_stage_attempt_id": "00000001-2222-4222-8222-222222222222",
+  "profile_attempt_no": 1,
+  "lineage_status": "SUCCEEDED",
+  "lineage_request_ref": "s3://ops/silver-lineage/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000002-2222-4222-8222-222222222222/request.json",
+  "lineage_request_sha256": "3552784d59b10acc2d4bf7efecd11f5b423094c35125db451ba9cca06eaaadf8",
+  "lineage_completion_ref": "s3://ops/silver-lineage/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000002-2222-4222-8222-222222222222/completion.json",
+  "lineage_completion_sha256": "94572589d64b6002bcabf15617301c0611f495a57bfa2e782e865a8954fba3f3",
+  "lineage_stage_attempt_id": "00000002-2222-4222-8222-222222222222",
+  "normalize_status": "SUCCEEDED",
+  "normalize_request_ref": "s3://ops/silver-normalize-metadata/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000003-2222-4222-8222-222222222222/request.json",
+  "normalize_request_sha256": "0c849cfc8a23a5ba41021125655c31281b1fc43d6d73bf04c88d1a88bdadcbdd",
+  "normalize_completion_ref": "s3://ops/silver-normalize-metadata/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000003-2222-4222-8222-222222222222/completion.json",
+  "normalize_completion_sha256": "b8ff30d4bd304c2e579f0202e01fd2244d12fba8a8c1e2c8baa4a98e9a5e0a9a",
+  "normalize_stage_attempt_id": "00000003-2222-4222-8222-222222222222",
+  "reconcile_status": "SUCCEEDED",
+  "reconcile_request_ref": "s3://ops/silver-reconcile-documents/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000004-2222-4222-8222-222222222222/request.json",
+  "reconcile_request_sha256": "dcb867628c9edc998f688fca24c4b9e1b602133a28bc300430422f0d8ff4b0d7",
+  "reconcile_completion_ref": "s3://ops/silver-reconcile-documents/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000004-2222-4222-8222-222222222222/completion.json",
+  "reconcile_completion_sha256": "238c42513423ced1a94724a07f94dfb38190ecf616d975759f82c6e7f08de5be",
+  "reconcile_stage_attempt_id": "00000004-2222-4222-8222-222222222222",
+  "relationships_status": "SUCCEEDED",
+  "relationships_request_ref": "s3://ops/silver-resolve-relationships/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000005-2222-4222-8222-222222222222/request.json",
+  "relationships_request_sha256": "15282b41e41d0ed56d885bb6fef53d18d4ba62e2a9dae5d653303ec5c7263770",
+  "relationships_completion_ref": "s3://ops/silver-resolve-relationships/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000005-2222-4222-8222-222222222222/completion.json",
+  "relationships_completion_sha256": "a4848c47ab9cafb2fdd7d21d47cab750d5bf7dcce1951c45ddc3fad7fd5ea80b",
+  "relationships_stage_attempt_id": "00000005-2222-4222-8222-222222222222",
+  "parse_status": "SUCCEEDED",
+  "parse_request_ref": "s3://ops/silver-parse-documents/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000006-2222-4222-8222-222222222222/request.json",
+  "parse_request_sha256": "2021b169b2720ed7bba5a2fca3080fe92e8b804a23fe1f459fbd6008b3d72175",
+  "parse_completion_ref": "s3://ops/silver-parse-documents/25aaeaef1035dcbfcba14715dc64afcd1b3faa5ac5eb5549675cc552f4329629/11111111-1111-4111-8111-111111111111/00000006-2222-4222-8222-222222222222/completion.json",
+  "parse_completion_sha256": "a8a8233f2b2ea8f2182dca8cb3c0ce52092acc4f78c1e1f8fa69480b8c1cfbf0"
+}
+```
+
+Trong ví dụ, `stage_attempt_id` là lượt parse `00000006-...`. Trường `relationships_stage_attempt_id` giữ lại lượt P2-05 `00000005-...`, còn `reconcile_stage_attempt_id` là lượt P2-04 `00000004-...`.
+
+`execution_status = RUNNING` là giá trị được truyền tiếp từ lúc chuẩn bị build, còn `parse_status = SUCCEEDED` cho biết riêng lượt parse đã thành công. `decision = BUILD` là quyết định minh họa lúc chuẩn bị Silver.
 
 ### Example Data
 

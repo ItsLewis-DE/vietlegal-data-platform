@@ -126,21 +126,9 @@ flowchart TD
     L --> M
 ```
 
-## 3. Execution Trace
-
-| Step | Function | File path | Responsibility |
-| --- | --- | --- | --- |
-| 01 | `normalize_metadata()` · `run_normalize_metadata()` | [DAG](../orchestration/dags/bronze_to_silver.py#L77) · [pipeline.py](../orchestration/pipeline.py#L684) | Đọc build request và xử lý lỗi cuối của lượt trước nếu có. |
-| 02 | `_normalize_input()` · `load_metadata_input()` | [pipeline.py](../orchestration/pipeline.py#L623) · [normalize_report.py](../silver/normalize_report.py#L81) | Đối chiếu catalog LINEAGE, xác minh checkpoint và lấy bộ metadata cụ thể. |
-| 03 | `get_or_start_attempt()` · `load_request()` | [stage_attempts.py](../silver/stage_attempts.py#L44) · [normalize_report.py](../silver/normalize_report.py#L106) | Dùng lại hoặc cấp lượt, đọc và xác minh request của lượt. |
-| 04 | `run_normalize_container()` · `main()` | [spark_adapter.py](../orchestration/spark_adapter.py#L35) · [jobs/normalize_metadata.py](../orchestration/jobs/normalize_metadata.py#L16) | Chạy hoặc theo dõi Docker. Spark kiểm tra lại đầu vào cùng code và ghi báo cáo. |
-| 05 | `normalize_metadata()` · `normalize_rows()` · `quality_counts()` | [silver/jobs/normalize_metadata.py](../silver/jobs/normalize_metadata.py#L19) | Chuẩn hóa các cột, tính thống kê, ghi Parquet và kiểm tra dữ liệu đã ghi. |
-| 06 | `publish_completion()` hoặc `load_completion()` | [normalize_report.py](../silver/normalize_report.py#L160) | Ghi checkpoint sau khi xác minh đầu ra, hoặc xác minh checkpoint đã lưu khi dùng lại lượt thành công. |
-
-
 ### Example Data
 
-Ví dụ các trường được bổ sung hoặc gán lại trên pointer khi thành công.
+Pointer:
 
 ```json
 {

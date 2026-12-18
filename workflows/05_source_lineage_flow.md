@@ -137,9 +137,7 @@ flowchart TD
 | 04 | `main()` · `lineage_config()` · `attach_locator()` | [source_lineage.py](../orchestration/jobs/source_lineage.py#L14) · [jobs/lineage.py](../silver/jobs/lineage.py#L39) · [lineage.py](../silver/lineage.py#L96) | Đọc file Bronze theo ref, ghi Parquet cho từng nhóm, kiểm tra output và ghi báo cáo. |
 | 05 | `record_lineage_success()` · `verify_report()` | [pipeline.py](../orchestration/pipeline.py#L542) · [lineage_report.py](../silver/lineage_report.py#L107) | Xác minh đầu ra, ghi checkpoint và cập nhật lượt `SUCCEEDED`. |
 
-### Example Data
-
-Task giữ các key từ pointer đầu vào, lưu ID và số lượt PROFILE vào `profile_stage_attempt_id` và `profile_attempt_no`, rồi dùng `stage_attempt_id` và `attempt_no` cho lượt LINEAGE hiện tại. Cả nhánh dùng lại lượt `SUCCEEDED` và nhánh vừa chạy Spark thành công đều bàn giao các trường dưới đây.
+Pointer:
 
 ```json
 {

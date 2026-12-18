@@ -21,7 +21,7 @@ with DAG(
     tags=['bronze', 'silver', 'source-profile'],
     doc_md='Bronze → Silver build preparation → source profile → source lineage → normalize metadata → '
            'reconcile documents → resolve relationships → parse documents (parse_mode=sample or full). '
-           'Each source stage retries independently; the execution stays RUNNING for later Silver stages.',
+           'Publish the Silver manifest or reuse a previously published build.',
 ) as dag:
     @task
     def prepare():
@@ -48,6 +48,12 @@ with DAG(
     def prepare_silver(pointer):
         from orchestration.pipeline import prepare_build
         return prepare_build(pointer)
+
+    @task.branch
+    def silver_path(pointer):
+        if pointer['execution_status'] == 'RUNNING':
+            return ['source_profile', 'publish_silver']
+        return 'publish_silver'
 
     # Leave time after the two-hour container wait to persist/reconcile evidence.
     # Airflow's three task invocations and the catalog's three Spark attempts are
@@ -114,13 +120,24 @@ with DAG(
         from airflow.exceptions import AirflowFailException, AirflowSkipException
 
         if 'parse_mode' not in (get_current_context()['dag_run'].conf or {}):
-            raise AirflowSkipException('Set parse_mode to sample or full to enable P3-05.')
+                raise AirflowFailException('Cần truyền parse_mode là sample hoặc full.')
         from orchestration.pipeline import ParseExecutionFailed, run_parse_documents
         try:
             return run_parse_documents(pointer, _spark_environment())
         except ParseExecutionFailed as error:
             raise AirflowFailException(str(error)) from None
 
+    # Parsing is optional. A failed upstream must still block publication.
+    @task(trigger_rule='none_failed_min_one_success')
+    def publish_silver(prepared, relationships, parsed):
+        from orchestration.pipeline import publish_silver as publish
+        return publish(prepared, relationships, parsed)
+
     prepared = prepare_silver(download_ingestion(plan_ingestion(pin_source(prepare()))))
-    reconciled = reconcile_documents(normalize_metadata(source_lineage(source_profile(prepared))))
-    parse_documents(resolve_relationships(reconciled))
+    route = silver_path(prepared)
+    profile = source_profile(prepared)
+    route >> profile
+    reconciled = reconcile_documents(normalize_metadata(source_lineage(profile)))
+    relationships = resolve_relationships(reconciled)
+    parsed = parse_documents(relationships)
+    route >> publish_silver(prepared, relationships, parsed)
