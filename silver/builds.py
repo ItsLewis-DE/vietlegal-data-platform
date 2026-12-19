@@ -299,8 +299,13 @@ class BuildCatalog:
             ''', (manifest_ref, manifest_sha256, quality_report_ref, build['silver_build_id']))
             return result
 
-    def set_projection(self, silver_build_id: str, status: str, *, error_ref: str | None = None) -> dict:
-        """Record projection progress, without loading any business tables."""
+    def set_projection(
+        self, silver_build_id: str, status: str, *, error_ref: str | None = None,
+        load: Callable | None = None,
+    ) -> dict:
+        """Commit the loader's writes and SUCCEEDED together under the build lock."""
+        if load is not None and status != 'SUCCEEDED':
+            raise ValueError('Only a successful projection transaction may load data')
         if status not in {'RUNNING', 'SUCCEEDED', 'FAILED'}:
             raise ValueError('Invalid projection status')
         if (status == 'FAILED') != (error_ref is not None):
@@ -321,9 +326,11 @@ class BuildCatalog:
             allowed = {'PENDING': {'RUNNING'}, 'RUNNING': {'SUCCEEDED', 'FAILED'}, 'FAILED': {'RUNNING'}, 'SUCCEEDED': set()}
             if status not in allowed[previous]:
                 raise InvalidTransition('Invalid projection transition')
+            if load is not None:
+                load(cursor, build)
             cursor.execute('''
                 UPDATE catalog.silver_builds SET projection_status = %s, projection_error_ref = %s,
-                    projection_updated_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                    projection_updated_at = clock_timestamp(), updated_at = clock_timestamp()
                 WHERE silver_build_id = %s RETURNING *
             ''', (status, error_ref, silver_build_id))
             return cursor.fetchone()

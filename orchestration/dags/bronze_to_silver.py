@@ -21,7 +21,7 @@ with DAG(
     tags=['bronze', 'silver', 'source-profile'],
     doc_md='Bronze → Silver build preparation → source profile → source lineage → normalize metadata → '
            'reconcile documents → resolve relationships → parse documents (parse_mode=sample or full). '
-           'Publish the Silver manifest or reuse a previously published build.',
+           'Publish or reuse the Silver manifest, then load its PostgreSQL projection.',
 ) as dag:
     @task
     def prepare():
@@ -117,21 +117,29 @@ with DAG(
     @task(retries=2, retry_delay=timedelta(seconds=30),
           execution_timeout=timedelta(hours=2, minutes=10), max_active_tis_per_dag=1)
     def parse_documents(pointer):
-        from airflow.exceptions import AirflowFailException, AirflowSkipException
+        from airflow.exceptions import AirflowFailException
 
         if 'parse_mode' not in (get_current_context()['dag_run'].conf or {}):
-                raise AirflowFailException('Cần truyền parse_mode là sample hoặc full.')
+            raise AirflowFailException('Cần truyền parse_mode là sample hoặc full.')
         from orchestration.pipeline import ParseExecutionFailed, run_parse_documents
         try:
             return run_parse_documents(pointer, _spark_environment())
         except ParseExecutionFailed as error:
             raise AirflowFailException(str(error)) from None
 
-    # Parsing is optional. A failed upstream must still block publication.
+    # Reuse skips parsing. A failed producer must still block publication.
     @task(trigger_rule='none_failed_min_one_success')
-    def publish_silver(prepared, parsed):
+    def publish_silver(prepared):
         from orchestration.pipeline import publish_silver as publish
+        parsed = None
+        if prepared['execution_status'] == 'RUNNING':
+            parsed = get_current_context()['ti'].xcom_pull(task_ids='parse_documents')
         return publish(prepared, parsed)
+
+    @task(max_active_tis_per_dag=1)
+    def ensure_silver_projection(pointer):
+        from orchestration.pipeline import ensure_silver_projection as project
+        return project(pointer)
 
     prepared = prepare_silver(download_ingestion(plan_ingestion(pin_source(prepare()))))
     route = silver_path(prepared)
@@ -140,4 +148,7 @@ with DAG(
     reconciled = reconcile_documents(normalize_metadata(source_lineage(profile)))
     relationships = resolve_relationships(reconciled)
     parsed = parse_documents(relationships)
-    route >> publish_silver(prepared, relationships, parsed)
+    published = publish_silver(prepared)
+    route >> published
+    parsed >> published
+    ensure_silver_projection(published)

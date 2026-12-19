@@ -1029,3 +1029,39 @@ def publish_silver(prepared: dict, parsed: dict | None) -> dict:
         verify_manifest=partial(manifest.verify_manifest, silver),
     )
     return _published_pointer(prepared, execution)
+
+
+def ensure_silver_projection(pointer: dict) -> dict:
+    """Resume a published build's PostgreSQL load on either DAG branch."""
+    from silver.projection import load_projection
+
+    build_id = pointer['silver_build_id']
+    catalog = BuildCatalog(connect_catalog)
+    build = catalog.get_build(build_id)
+    if (not build or build['status'] != 'SUCCEEDED'
+            or any(build[k] != pointer[k] for k in ('silver_manifest_ref', 'silver_manifest_sha256'))):
+        raise InvalidTransition('Projection requires the published manifest of this build')
+    ready = {**pointer, 'projection_status': 'SUCCEEDED', 'pipeline_status': 'SILVER_PROJECTION_COMPLETE'}
+    if build['projection_status'] == 'SUCCEEDED':
+        return ready
+
+    silver = storage('SILVER', os.getenv('MINIO_SILVER_BUCKET', 'silver'))
+    ops = Storage(silver.client, bucket=os.getenv('MINIO_OPS_BUCKET', 'ops'))
+    catalog.set_projection(build_id, 'RUNNING') #Đánh dấu quá trình nạp dữ liệu Silver vào Postgres
+    try:
+        catalog.set_projection(build_id, 'SUCCEEDED', load=partial(load_projection, store=silver)) #Bawsrt đầu project dữ liệu từ silver xuống postgres
+    except Exception as error:
+        # A commit can succeed even if the client never receives its response.
+        # If PostgreSQL or evidence storage is unavailable, leave recovery to Airflow.
+        current = catalog.get_build(build_id)
+        if current['projection_status'] == 'SUCCEEDED':
+            return ready
+        if current['projection_status'] == 'RUNNING':
+            evidence = publish(ops, f'silver-projection/{build_id}/errors/{uuid4().hex}.json', {
+                'stage': 'SILVER_PROJECTION', 'status': 'FAILED', 'silver_build_id': build_id,
+                'execution_id': pointer['execution_id'], 'silver_manifest_ref': pointer['silver_manifest_ref'],
+                'error_type': type(error).__name__, 'sqlstate': getattr(error, 'pgcode', None),
+            })
+            catalog.set_projection(build_id, 'FAILED', error_ref=evidence['ref'])
+        raise
+    return ready
